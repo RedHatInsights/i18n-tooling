@@ -1902,9 +1902,17 @@ export class PhraseWorkflow {
       }
     }
 
+    // A trusted reconcile config is enough to verify live job UIDs and filenames.
+    const pins: PhrasePinOptions = options.config
+      ? {
+          expectedProjectUid: options.expectedProjectUid ?? options.config.projectUid,
+          expectedSourceFilename:
+            options.expectedSourceFilename ?? options.config.sourceCatalog.filename,
+        }
+      : options;
     const context: PhraseReconcileContext = {
       options,
-      pins: options,
+      pins,
       fallbackAssignees: options.fallbackAssignees ?? [],
       repairScope: options.repairScope,
       assignmentWarnings: new Map(),

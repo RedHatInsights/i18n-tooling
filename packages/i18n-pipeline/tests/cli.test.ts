@@ -2132,6 +2132,8 @@ objects:
     const currentKey = "a".repeat(64);
     const otherReadyKey = "b".repeat(64);
     const otherStuckKey = "c".repeat(64);
+    const sameProjectKey = "d".repeat(64);
+    const sameFilenameKey = "e".repeat(64);
     const batch = (
       key: string,
       phase: string,
@@ -2165,9 +2167,35 @@ objects:
         ),
       ],
       [otherStuckKey, batch(otherStuckKey, "creating", otherConfig, { de: { phase: "pending" } })],
+      [
+        sameProjectKey,
+        batch(
+          sameProjectKey,
+          "unknown",
+          {
+            ...currentConfig,
+            sourceCatalog: { ...currentConfig.sourceCatalog, filename: "other-en.json" },
+          },
+          { fr: { phase: "pending" } },
+        ),
+      ],
+      [
+        sameFilenameKey,
+        batch(
+          sameFilenameKey,
+          "unknown",
+          {
+            ...currentConfig,
+            projectUid: "other-project",
+          },
+          { fr: { phase: "pending" } },
+        ),
+      ],
     ]);
-    const otherStuckBefore = structuredClone(stateRecords.get(otherStuckKey));
-    const otherReadyBefore = structuredClone(stateRecords.get(otherReadyKey));
+    const foreignRecordsBefore = structuredClone(
+      [...stateRecords].filter(([key]) => key !== currentKey),
+    );
+    const writtenBatchKeys = new Set<string>();
     let revisionNumber = 0;
     const revisions = new Map(
       [...stateRecords.keys()].map((key) => [key, `sha-${++revisionNumber}`]),
@@ -2209,6 +2237,7 @@ objects:
           );
         }
         if (method === "PUT") {
+          writtenBatchKeys.add(key);
           const body = JSON.parse(String(init?.body)) as { content: string };
           stateRecords.set(
             key,
@@ -2290,14 +2319,15 @@ objects:
     expect(output.some((line) => line.startsWith(`${currentKey.slice(0, 12)} fr: pending`))).toBe(
       true,
     );
-    expect(output.some((line) => line.includes(otherStuckKey.slice(0, 12)))).toBe(false);
     expect(stateRecords.get(currentKey)).toMatchObject({
       phase: "ready",
       jobs: [{ uid: "recovered-job-fr" }],
     });
-    expect(output.some((line) => line.includes(otherReadyKey.slice(0, 12)))).toBe(false);
-    expect(stateRecords.get(otherReadyKey)).toEqual(otherReadyBefore);
-    expect(stateRecords.get(otherStuckKey)).toEqual(otherStuckBefore);
+    expect(writtenBatchKeys).toEqual(new Set([currentKey]));
+    for (const [key, record] of foreignRecordsBefore) {
+      expect(output.some((line) => line.includes(key.slice(0, 12)))).toBe(false);
+      expect(stateRecords.get(key)).toEqual(record);
+    }
     expect(listProjectUids.every((projectUid) => projectUid === "project-uid")).toBe(true);
     expect(listWorkflowLevels).toEqual(["1", "1", "2", "2"]);
   });
