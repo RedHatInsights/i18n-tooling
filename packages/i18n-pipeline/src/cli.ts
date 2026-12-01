@@ -701,6 +701,8 @@ async function runTmsCommand(
 
     const results: PhraseReconcileResult[] = await workflow.reconcile({
       ...phrasePins,
+      config: parsed.workflow,
+      repository: repositoryName,
       fallbackAssignees,
       repairScope: {
         projectUid: parsed.workflow.projectUid,

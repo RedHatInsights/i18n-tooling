@@ -98,14 +98,14 @@ describe("Phrase batch state decoder", () => {
     ["jobs", { jobs: undefined }],
     ["config", { config: undefined }],
     ["phase", { phase: "done" }],
-    ["locales.fr.phase", { locales: { fr: { phase: "done" } } }],
-    ["locales.fr", { locales: { fr: null } }],
+    ["locales entry.phase", { locales: { fr: { phase: "done" } } }],
+    ["locales entry", { locales: { fr: null } }],
     [
-      "locales.fr.pullRequestBranch",
+      "locales entry.pullRequestBranch",
       { locales: { fr: { phase: "pending", pullRequestBranch: "main" } } },
     ],
     [
-      "locales.fr.pullRequestUrl",
+      "locales entry.pullRequestUrl",
       {
         locales: {
           fr: { phase: "pending", pullRequestUrl: "https://github.com/example/other/pull/7" },
@@ -113,14 +113,17 @@ describe("Phrase batch state decoder", () => {
       },
     ],
     [
-      "locales.fr.pullRequestUrl",
+      "locales entry.pullRequestUrl",
       {
         locales: {
           fr: { phase: "pending", pullRequestUrl: "https://github.com/example/app/pull/7/files" },
         },
       },
     ],
-    ["locales.de", { locales: { de: { phase: "pending" } } }],
+    [
+      "locales: contains an entry not in config.targetLocales",
+      { locales: { de: { phase: "pending" } } },
+    ],
     ["schema: unsupported state schema", { schema: 2 }],
     [
       "jobs[0].importStatus.status",
@@ -137,7 +140,9 @@ describe("Phrase batch state decoder", () => {
   it("validates PR URLs against the configured GitHub Enterprise origin", () => {
     const record = batchRecord();
     record.locales.fr!.pullRequestUrl = "https://git.example.org/example/app/pull/7";
-    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow("locales.fr.pullRequestUrl");
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestUrl",
+    );
     expect(decodePhraseBatchRecord(record, record.key, "https://git.example.org")).toEqual(record);
   });
 });
@@ -165,11 +170,15 @@ function openPullRequestHarness(
     laggingPullRequestHead?: boolean;
     apiUrl?: string;
     branch?: string;
+    headRef?: string;
+    headRepository?: string;
     discovery?: "open" | "race" | "create" | "unsupported";
   } = {},
 ) {
   const outputPath = options.outputPath ?? "locales/fr.json";
   const branch = options.branch ?? pullRequest.branch;
+  const origin = options.apiUrl ? new URL(options.apiUrl).origin : "https://github.com";
+  const pullRequestUrl = `${origin}/example/app/pull/7`;
   const calls: Array<{ url: string; method: string }> = [];
   const events: string[] = [];
   const refUpdateStatuses = [...(options.refUpdateStatuses ?? [])];
@@ -196,7 +205,7 @@ function openPullRequestHarness(
       return response([
         {
           state: "open",
-          html_url: "https://github.com/example/app/pull/7",
+          html_url: pullRequestUrl,
           head: { sha: branchHead },
         },
       ]);
@@ -206,7 +215,7 @@ function openPullRequestHarness(
       const requestedDraft = JSON.parse(String(init?.body)).draft;
       if (options.discovery === "create") {
         draft = requestedDraft;
-        return response({ html_url: "https://github.com/example/app/pull/7" }, 201);
+        return response({ html_url: pullRequestUrl }, 201);
       }
       return response({ message: "Validation Failed" }, 422);
     }
@@ -219,6 +228,8 @@ function openPullRequestHarness(
             : "open",
         head: {
           sha: options.laggingPullRequestHead ? initialHead : branchHead,
+          ref: options.headRef ?? branch,
+          repo: { full_name: options.headRepository ?? "example/app" },
         },
         draft,
         body: currentBody,
@@ -371,8 +382,8 @@ function openPullRequestHarness(
     draft: false,
     repository: "example/app",
     baseRef: "phrase-pilot",
-    branch: pullRequest.branch,
-    pullRequestUrl: "https://github.com/example/app/pull/7",
+    branch,
+    pullRequestUrl,
     headSha: branchHead,
     recordToolingCommitSha,
     title: pullRequest.title,
@@ -1602,7 +1613,11 @@ describe("GitHubPhraseRepository", () => {
       const url = input instanceof Request ? input.url : String(input);
       calls.push({ url, init });
       if (url.endsWith("/pulls/7") && init?.method === "GET") {
-        return response({ state: "open", draft: false, head: { sha: "branch-head" } });
+        return response({
+          state: "open",
+          draft: false,
+          head: { sha: "branch-head", ref: pullRequest.branch, repo: { full_name: "example/app" } },
+        });
       }
       if (url.includes("/contents/locales/fr.json?ref=branch-head")) {
         return response({
@@ -1664,6 +1679,8 @@ describe("GitHubPhraseRepository", () => {
     await expect(repository.getPullRequestState(update.pullRequestUrl)).resolves.toEqual({
       state: "open",
       headSha: "branch-head",
+      headBranch: pullRequest.branch,
+      headRepository: "example/app",
     });
     await expect(repository.updateOpenPullRequest(update)).resolves.toEqual({
       changed: true,
@@ -2058,6 +2075,23 @@ describe("GitHubPhraseRepository", () => {
       ).rejects.toMatchObject({ status: 409 });
       expect(harness.branchHead).toBe("merge-head");
       expect(harness.calls.some(({ method }) => method !== "GET")).toBe(false);
+    },
+  );
+
+  it.each([{ headRef: "feature/unrelated" }, { headRepository: "fork/app" }])(
+    "refuses a recorded PR update with the wrong head identity: %j",
+    async (identity) => {
+      const headSha = "c".repeat(40);
+      const harness = openPullRequestHarness(headSha, identity);
+      await expect(
+        harness.repository.updateOpenPullRequest(
+          harness.makeUpdate(noToolingCommitWrite, {
+            draft: true,
+            expectedToolingCommitSha: headSha,
+          }),
+        ),
+      ).rejects.toThrow("head does not match");
+      expect(harness.calls.map(({ method }) => method)).toEqual(["GET"]);
     },
   );
 
@@ -2496,7 +2530,14 @@ describe("GitHubPhraseRepository", () => {
       if (url.endsWith("/pulls/7") && init?.method === "GET") {
         pullRequestChecks += 1;
         return pullRequestChecks < 3
-          ? response({ state: "open", head: { sha: branchHead } })
+          ? response({
+              state: "open",
+              head: {
+                sha: branchHead,
+                ref: pullRequest.branch,
+                repo: { full_name: "example/app" },
+              },
+            })
           : response({ state: "closed", merged_at: null });
       }
       if (url.includes(`/contents/locales/fr.json?ref=${branchHead}`)) {

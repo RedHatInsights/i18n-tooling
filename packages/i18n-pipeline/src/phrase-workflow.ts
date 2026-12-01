@@ -17,6 +17,11 @@ import type {
   PhraseJobPart,
 } from "./phrase-client.js";
 import { overlongFeoTranslationsWarning, suggestFeoLocale } from "./feo-locale.js";
+import {
+  assertPhraseConfigBinding,
+  decodePhraseBatchRecord,
+  PhraseStateRecordError,
+} from "./phrase-state.js";
 import { targetAdapterId, validatePhraseWorkflowConfig } from "./phrase-config.js";
 import {
   extractFeoCatalog,
@@ -159,6 +164,8 @@ export interface PhraseSubmissionReservation {
 }
 
 export interface PhraseBatchStateStore {
+  /** Web origin of persisted PR URLs; defaults to github.com. */
+  readonly pullRequestOrigin?: string;
   readSubmissionReservation(scope: string): Promise<PhraseSubmissionReservation | undefined>;
   /**
    * Atomic compare-and-swap, written after the batch record exists and before any Phrase job is
@@ -201,11 +208,31 @@ export interface PhraseLocalePullRequest {
   managedPaths?: string[];
 }
 
-export type PhrasePullRequestState =
+export type PhrasePullRequestState = {
+  headBranch?: string;
+  headRepository?: string;
+} & (
   | { state: "open"; headSha: string }
   /** `mergeCommitSha` holds the tree that landed, including reviewer commits. */
   | { state: "merged"; headSha?: string; mergeCommitSha?: string }
-  | { state: "closed"; headSha?: string };
+  | { state: "closed"; headSha?: string }
+);
+
+export function assertPhrasePullRequestHead(
+  state: PhrasePullRequestState,
+  branch: string,
+  repository: string,
+): void {
+  if (
+    state.headBranch !== branch ||
+    state.headRepository?.toLowerCase() !== repository.toLowerCase()
+  ) {
+    throw new PhraseRepositoryError(
+      "Pull request head does not match the recorded Phrase branch and repository",
+      409,
+    );
+  }
+}
 
 export interface PhraseLocalePullRequestCreated {
   pullRequestUrl: string;
@@ -368,12 +395,15 @@ export interface PhraseReconcileResult {
   reason?: string;
 }
 
-export interface PhraseReconcileOptions {
+export type PhraseReconcileOptions = {
   expectedProjectUid?: string;
   expectedSourceFilename?: string;
   fallbackAssignees?: string[];
   repairScope?: PhraseRepairScope;
-}
+} & (
+  | { config: PhraseWorkflowConfig; repository: string }
+  | { config?: undefined; repository?: undefined }
+);
 
 export interface PhraseRepairScope {
   projectUid: string;
@@ -490,6 +520,7 @@ type ImportLocaleClassification =
   | { phase: "complete" };
 
 interface PhraseReconcileContext {
+  options: PhraseReconcileOptions;
   pins: PhrasePinOptions;
   fallbackAssignees: string[];
   repairScope?: PhraseRepairScope;
@@ -993,8 +1024,16 @@ function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function isStateRecordError(error: unknown): boolean {
+  return (
+    error instanceof PhraseStateRecordError ||
+    (error instanceof Error && error.cause instanceof PhraseStateRecordError)
+  );
+}
+
 function safeFailureReason(error: unknown): string {
-  if (error instanceof PhrasePinMismatchError) return error.message;
+  if (error instanceof PhraseStateRecordError || error instanceof PhrasePinMismatchError)
+    return error.message;
   if (error instanceof PhraseJobVisibilityError || error instanceof PhraseAmbiguousRecoveryError) {
     return error.message;
   }
@@ -1301,6 +1340,21 @@ function assertRefreshedJobs(
 function localePullRequestBranch(batchKey: string, repositoryLocale: string): string {
   const localeSlug = repositoryLocale.replace(/[^A-Za-z0-9._-]+/g, "-");
   return `i18n/phrase-${batchKey.slice(0, 16)}-${localeSlug}`;
+}
+
+function recordedPullRequestBranch(record: PhraseBatchRecord, target: PhraseTargetLocale): string {
+  const locale = record.locales[target.phraseLocale];
+  return locale?.pullRequestBranch ?? localePullRequestBranch(record.key, target.repositoryLocale);
+}
+
+function assertRecordedPullRequestHead(
+  state: PhrasePullRequestState,
+  record: PhraseBatchRecord,
+  phraseLocale: string,
+): void {
+  const target = record.config.targetLocales.find((target) => target.phraseLocale === phraseLocale);
+  if (!target) throw new PhraseRepositoryError("Phrase pull request locale is not configured", 409);
+  assertPhrasePullRequestHead(state, recordedPullRequestBranch(record, target), record.repository);
 }
 
 function isClosedInvalidPullRequest(locale: PhraseLocaleRecord): boolean {
@@ -1763,6 +1817,31 @@ export class PhraseWorkflow {
     };
   }
 
+  private async readReconcileBatch(
+    key: string,
+    options: PhraseReconcileOptions,
+    skipOtherIdentity = false,
+  ): Promise<StoredPhraseBatch | undefined> {
+    const { state } = this.dependencies;
+    const stored = await state.readBatch(key);
+    if (!stored) return;
+    const record = decodePhraseBatchRecord(stored.record, key, state.pullRequestOrigin);
+    if (options.config) {
+      if (
+        record.config.projectUid !== options.config.projectUid ||
+        record.config.sourceCatalog.filename !== options.config.sourceCatalog.filename
+      ) {
+        if (skipOtherIdentity) return;
+        throw new PhraseStateRecordError(
+          "batch identity",
+          "does not match the current reconcile config",
+        );
+      }
+      assertPhraseConfigBinding(record, options.config, options.repository);
+    }
+    return stored;
+  }
+
   async reconcile(options: PhraseReconcileOptions = {}): Promise<PhraseReconcileResult[]> {
     if (
       hasPhrasePins(options) &&
@@ -1777,19 +1856,23 @@ export class PhraseWorkflow {
     const unreadableBatchKeys = new Set<string>();
     for (const key of await this.dependencies.state.listBatchKeys()) {
       try {
-        const stored = await this.dependencies.state.readBatch(key);
+        const stored = await this.readReconcileBatch(key, options, true);
         if (stored) storedBatches.push(stored);
       } catch (error) {
         unreadableBatchKeys.add(key);
         results.push({
           batchKey: key,
-          phase: error instanceof PhrasePinMismatchError ? "failed" : "retrying",
+          phase:
+            isStateRecordError(error) || error instanceof PhrasePinMismatchError
+              ? "failed"
+              : "retrying",
           reason: safeFailureReason(error),
         });
       }
     }
 
     const context: PhraseReconcileContext = {
+      options,
       pins: options,
       fallbackAssignees: options.fallbackAssignees ?? [],
       repairScope: options.repairScope,
@@ -1808,11 +1891,15 @@ export class PhraseWorkflow {
       unreadableBatchKeys,
     };
     const rejectedBatchKeys = new Set<string>();
+    const prepassFailed = (batchKey: string, error: unknown) => {
+      rejectedBatchKeys.add(batchKey);
+      results.push({ batchKey, phase: "retrying", reason: safeFailureReason(error) });
+    };
     for (let index = 0; index < storedBatches.length; index += 1) {
       let stored = storedBatches[index]!;
       let { record } = stored;
-      if (!needsReconciliation(record)) continue;
       try {
+        if (!needsReconciliation(record)) continue;
         assertExpectedBatchConfig(record, context.pins);
         const needsStuckBatchRepair =
           (record.phase === "creating" || record.phase === "unknown") && !record.jobs.length;
@@ -1899,18 +1986,22 @@ export class PhraseWorkflow {
       const cached = context.storedBatches.get(stored.record.key);
       if (!cached || rejectedBatchKeys.has(cached.record.key)) continue;
       let { record, revision } = cached;
-      for (const [phraseLocale, locale] of Object.entries(record.locales)) {
-        if (locale.pullRequestAssigneesPending !== true) {
-          continue;
+      try {
+        for (const [phraseLocale, locale] of Object.entries(record.locales)) {
+          if (locale.pullRequestAssigneesPending !== true) {
+            continue;
+          }
+          ({ record, revision } = await this.assignPullRequestBestEffort(
+            context,
+            record,
+            revision,
+            phraseLocale,
+          ));
+          cached.record = record;
+          cached.revision = revision;
         }
-        ({ record, revision } = await this.assignPullRequestBestEffort(
-          context,
-          record,
-          revision,
-          phraseLocale,
-        ));
-        cached.record = record;
-        cached.revision = revision;
+      } catch (error) {
+        prepassFailed(record.key, error);
       }
     }
 
@@ -1932,36 +2023,40 @@ export class PhraseWorkflow {
           continue;
         }
       }
-      for (const [phraseLocale, locale] of Object.entries(record.locales)) {
-        if (
-          locale.phase !== "pr-created" ||
-          !locale.pullRequestUrl ||
-          locale.pullRequestReexportDelegated ||
-          (locale.pullRequestBatchKey && locale.pullRequestBatchKey !== record.key)
-        ) {
-          continue;
+      try {
+        for (const [phraseLocale, locale] of Object.entries(record.locales)) {
+          if (
+            locale.phase !== "pr-created" ||
+            !locale.pullRequestUrl ||
+            locale.pullRequestReexportDelegated ||
+            (locale.pullRequestBatchKey && locale.pullRequestBatchKey !== record.key)
+          ) {
+            continue;
+          }
+          const replacementKey = JSON.stringify([phraseLocale, locale.pullRequestUrl]);
+          if (prepassReplacementUrls.has(replacementKey)) continue;
+          prepassReplacementUrls.add(replacementKey);
+          const alreadyProcessed = prepassCleanupCounts.get(phraseLocale) ?? 0;
+          const remaining = MAX_SUPERSEDED_PULL_REQUESTS_PER_LOCALE - alreadyProcessed;
+          if (remaining <= 0) continue;
+          const processed = await this.processSupersededPullRequestsForLocale(
+            context,
+            record,
+            phraseLocale,
+            locale.pullRequestUrl,
+            remaining,
+          );
+          prepassCleanupCounts.set(phraseLocale, alreadyProcessed + processed);
         }
-        const replacementKey = JSON.stringify([phraseLocale, locale.pullRequestUrl]);
-        if (prepassReplacementUrls.has(replacementKey)) continue;
-        prepassReplacementUrls.add(replacementKey);
-        const alreadyProcessed = prepassCleanupCounts.get(phraseLocale) ?? 0;
-        const remaining = MAX_SUPERSEDED_PULL_REQUESTS_PER_LOCALE - alreadyProcessed;
-        if (remaining <= 0) continue;
-        const processed = await this.processSupersededPullRequestsForLocale(
-          context,
-          record,
-          phraseLocale,
-          locale.pullRequestUrl,
-          remaining,
-        );
-        prepassCleanupCounts.set(phraseLocale, alreadyProcessed + processed);
+      } catch (error) {
+        prepassFailed(record.key, error);
       }
     }
 
     const latestPullRequestRecords = new Map<string, PhraseBatchRecord>();
     const recordsByKey = new Map(storedBatches.map(({ record }) => [record.key, record]));
     for (const { record } of storedBatches) {
-      if (!needsReconciliation(record) || rejectedBatchKeys.has(record.key)) continue;
+      if (rejectedBatchKeys.has(record.key) || !needsReconciliation(record)) continue;
       for (const [phraseLocale, locale] of Object.entries(record.locales)) {
         if (
           locale.phase !== "pr-created" ||
@@ -2003,13 +2098,17 @@ export class PhraseWorkflow {
     );
 
     for (const stored of storedBatches) {
-      if (!needsReconciliation(stored.record) || rejectedBatchKeys.has(stored.record.key)) continue;
       try {
+        if (rejectedBatchKeys.has(stored.record.key) || !needsReconciliation(stored.record))
+          continue;
         await this.reconcileBatch(stored, results, context);
       } catch (error) {
         results.push({
           batchKey: stored.record.key,
-          phase: error instanceof PhrasePinMismatchError ? "failed" : "retrying",
+          phase:
+            isStateRecordError(error) || error instanceof PhrasePinMismatchError
+              ? "failed"
+              : "retrying",
           reason: safeFailureReason(error),
         });
       }
@@ -2111,6 +2210,18 @@ export class PhraseWorkflow {
     });
   }
 
+  private readPullRequestState(
+    context: PhraseReconcileContext,
+    url: string,
+  ): Promise<PhrasePullRequestState> {
+    let state = context.pullRequestStateCache.get(url);
+    if (!state) {
+      state = this.dependencies.repository.getPullRequestState(url);
+      context.pullRequestStateCache.set(url, state);
+    }
+    return state;
+  }
+
   /** Never throws: assignment problems become warnings on this locale's result. */
   private async assignPullRequestBestEffort(
     context: PhraseReconcileContext,
@@ -2184,6 +2295,14 @@ export class PhraseWorkflow {
         warningReasons.push(safeFailureReason(error));
       }
 
+      if (authorLogins.length || fallbackAssignees.length) {
+        try {
+          const state = await this.readPullRequestState(context, locale.pullRequestUrl);
+          assertRecordedPullRequestHead(state, record, phraseLocale);
+        } catch (error) {
+          return { record, revision, warning: transientWarning(error) };
+        }
+      }
       if (authorLogins.length) {
         try {
           assignedLogins = await this.dependencies.repository.addPullRequestAssignees(
@@ -2293,7 +2412,11 @@ export class PhraseWorkflow {
 
     let replacementSnapshot: Promise<string | undefined> | undefined;
     const replacementSnapshotSha = () =>
-      (replacementSnapshot ??= this.supersedingReplacementSnapshot(replacementPullRequestUrl));
+      (replacementSnapshot ??= this.supersedingReplacementSnapshot(
+        replacementRecord,
+        phraseLocale,
+        replacementPullRequestUrl,
+      ));
 
     const replacementNotice = `Replaced by #${replacementNumber} (batch \`${replacementRecord.key.slice(0, 12)}\`, source \`${replacementRecord.sourceCommit.slice(0, 7)}\`).`;
 
@@ -2314,6 +2437,9 @@ export class PhraseWorkflow {
           });
           continue;
         }
+
+        assertRecordedPullRequestHead(pullRequestState, stored.record, phraseLocale);
+        await replacementSnapshotSha();
 
         const ownedCommitShas = mergeToolingCommitShas(
           oldLocale.toolingCommitSha ? [oldLocale.toolingCommitSha] : undefined,
@@ -2428,11 +2554,14 @@ export class PhraseWorkflow {
    * Throws when a merged PR reports no commit, so cleanup retries instead of guessing.
    */
   private async supersedingReplacementSnapshot(
+    record: PhraseBatchRecord,
+    phraseLocale: string,
     replacementPullRequestUrl: string,
   ): Promise<string | undefined> {
     const state = await this.dependencies.repository.getPullRequestState(replacementPullRequestUrl);
-    if (state.state === "open") return state.headSha;
     if (state.state === "closed") return undefined;
+    assertRecordedPullRequestHead(state, record, phraseLocale);
+    if (state.state === "open") return state.headSha;
     const sha = state.mergeCommitSha ?? state.headSha;
     if (!sha) {
       throw new PhraseRepositoryError(
@@ -3128,12 +3257,14 @@ export class PhraseWorkflow {
         continue;
       }
       try {
-        let stateRequest = context.pullRequestStateCache.get(locale.pullRequestUrl);
-        if (!stateRequest) {
-          stateRequest = this.dependencies.repository.getPullRequestState(locale.pullRequestUrl);
-          context.pullRequestStateCache.set(locale.pullRequestUrl, stateRequest);
+        const pullRequestState = await this.readPullRequestState(context, locale.pullRequestUrl);
+        if (pullRequestState.state === "open") {
+          assertPhrasePullRequestHead(
+            pullRequestState,
+            recordedPullRequestBranch(record, target),
+            record.repository,
+          );
         }
-        const pullRequestState = await stateRequest;
         pullRequestStates.set(target.phraseLocale, pullRequestState);
         if (pullRequestState.state === "merged") {
           if (!locale.pullRequestFinalized || !locale.pullRequestMerged) {
@@ -3514,9 +3645,7 @@ export class PhraseWorkflow {
             findings.push({ severity: "error", problem });
           }
         }
-        const branch =
-          existingLocale?.pullRequestBranch ??
-          localePullRequestBranch(record.key, target.repositoryLocale);
+        const branch = recordedPullRequestBranch(record, target);
         const pullRequestBatchKey = existingLocale?.pullRequestBatchKey ?? record.key;
         const generatedYamlNote =
           record.config.frontendTemplate && errors.length
@@ -3650,7 +3779,7 @@ export class PhraseWorkflow {
           }
         };
         const recheckOwnedCommitEligibility = async (previousHeadSha: string | null) => {
-          const latest = await this.dependencies.state.readBatch(record.key);
+          const latest = await this.readReconcileBatch(record.key, context.options);
           if (!latest) {
             throw new PhraseRepositoryError(
               `Locale ${target.phraseLocale} commit was skipped and is retryable because its batch record disappeared`,
@@ -3717,7 +3846,7 @@ export class PhraseWorkflow {
                 throw error;
               }
               // A concurrent reconcile may have added another owned SHA at this revision.
-              const latest = await this.dependencies.state.readBatch(record.key);
+              const latest = await this.readReconcileBatch(record.key, context.options);
               if (!latest) {
                 throw new PhraseRepositoryError(
                   `Locale ${target.phraseLocale} commit was skipped and is retryable because its batch record disappeared`,
@@ -3939,8 +4068,9 @@ export class PhraseWorkflow {
           }
         }
       } catch (error) {
-        // A stale revision would make every later write in this batch fail; stop here.
+        // Do not keep writing with a stale revision or after a failed state recheck.
         if (
+          isStateRecordError(error) ||
           error instanceof PhraseBatchStateConflictError ||
           error instanceof PhrasePinMismatchError
         ) {
@@ -4036,7 +4166,9 @@ export class PhraseWorkflow {
     const parentKey = record.retryParentBatchKey;
     if (!parentKey || record.retryParentDelegated) return revision;
 
-    const parentStored = await this.dependencies.state.readBatch(parentKey);
+    const parentStored = context
+      ? await this.readReconcileBatch(parentKey, context.options)
+      : await this.dependencies.state.readBatch(parentKey);
     if (parentStored && hasPhrasePins(pins)) {
       if (context && !["failed", "superseded"].includes(parentStored.record.phase)) {
         await this.ensurePinnedReconcileJobs(parentStored.record, pins, context);

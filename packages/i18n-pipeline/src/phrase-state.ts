@@ -123,8 +123,8 @@ const frontend = shape<NonNullable<PhraseWorkflowConfig["frontendTemplate"]>>({
 const completion = shape<PhraseWorkflowConfig["completionPolicy"]>({
   default: policy,
   byLocale: optional((value, path) => {
-    for (const [locale, entry] of Object.entries(object(value, path))) {
-      policy(entry, `${path}.${locale}`);
+    for (const entry of Object.values(object(value, path))) {
+      policy(entry, path);
     }
     return value;
   }),
@@ -151,10 +151,48 @@ function decodeConfig(value: unknown, path: string): PhraseWorkflowConfig {
   }
   try {
     validatePhraseWorkflowConfig(config);
-  } catch (error) {
-    throw new PhraseStateRecordError(path, error instanceof Error ? error.message : String(error));
+  } catch {
+    // Config validation messages can quote stored values; do not print them in Actions logs.
+    throw new PhraseStateRecordError(path, "invalid workflow config");
   }
   return config;
+}
+
+export function assertPhraseConfigBinding(
+  record: PhraseBatchRecord,
+  current: PhraseWorkflowConfig,
+  repository: string,
+): void {
+  const mismatch = (field: string): never => {
+    throw new PhraseStateRecordError(field, "does not match the current reconcile config");
+  };
+  if (record.repository.toLowerCase() !== repository.toLowerCase()) mismatch("repository");
+  if (record.config.region !== current.region) mismatch("config.region");
+  if (record.config.frontendTemplate?.path !== current.frontendTemplate?.path) {
+    mismatch("config.frontendTemplate.path");
+  }
+  if (
+    record.config.frontendTemplate?.generateSourceCatalog !==
+    current.frontendTemplate?.generateSourceCatalog
+  ) {
+    mismatch("config.frontendTemplate.generateSourceCatalog");
+  }
+  const currentTargets = new Map(
+    current.targetLocales.map((target) => [target.phraseLocale, target]),
+  );
+  const localeId = (id: string) => (current.frontendTemplate ? (suggestFeoLocale(id) ?? id) : id);
+  for (const target of record.config.targetLocales) {
+    const configured = currentTargets.get(target.phraseLocale);
+    if (!configured)
+      throw new PhraseStateRecordError(
+        "config.targetLocales",
+        "stored Phrase locale is not configured",
+      );
+    if (configured.outputPath !== target.outputPath) mismatch("config.targetLocales.outputPath");
+    if (localeId(configured.repositoryLocale) !== localeId(target.repositoryLocale)) {
+      mismatch("config.targetLocales.repositoryLocale");
+    }
+  }
 }
 
 const job = shape<PhraseJobPart>({
@@ -282,10 +320,9 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
   const knownLocales = new Set(config.targetLocales.map(({ phraseLocale }) => phraseLocale));
   const checkLocale = localeShape(record.repository as string, origin);
   for (const [locale, value] of Object.entries(locales)) {
-    const path = `locales.${locale}`;
     if (!knownLocales.has(locale))
-      throw new PhraseStateRecordError(path, "not in config.targetLocales");
-    checkLocale(value, path);
+      throw new PhraseStateRecordError("locales", "contains an entry not in config.targetLocales");
+    checkLocale(value, "locales entry");
   }
   return record as unknown as PhraseBatchRecord;
 }
