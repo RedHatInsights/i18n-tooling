@@ -213,7 +213,7 @@ class FakePhrase {
     };
     const filename = this.jobFilenamesByUid.has(uid)
       ? this.jobFilenamesByUid.get(uid)
-      : (job.filename ?? "translation-template.json");
+      : (job.filename ?? this.expectedFilename);
     return {
       ...job,
       ...(filename === undefined ? {} : { filename }),
@@ -5302,6 +5302,30 @@ describe("PhraseWorkflow submission", () => {
       expect(state.writes).toBe(writes);
       expect(repository.pullRequestStateCalls).toBe(prReads);
       expect(phrase.targetDownloadCalls).toBe(downloads);
+    },
+  );
+
+  it.each(["other.json", undefined])(
+    "verifies the live Phrase filename %j against reconcile config without explicit pins",
+    async (filename) => {
+      const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      const batch = await workflow.submit(input);
+      expect(batch.jobs[0]?.filename).toBe(input.config.sourceCatalog.filename);
+      phrase.jobFilenamesByUid.set("job-fr", filename);
+      const before = await state.readBatch(batch.key);
+
+      expect(
+        await workflow.reconcile({ config: input.config, repository: input.repository }),
+      ).toEqual([
+        expect.objectContaining({
+          batchKey: batch.key,
+          phase: "failed",
+          reason: expect.stringContaining("source filename mismatch"),
+        }),
+      ]);
+      expect(await state.readBatch(batch.key)).toEqual(before);
+      expect(phrase.targetDownloadCalls).toBe(0);
+      expect(repository.pullRequests).toEqual([]);
     },
   );
 
