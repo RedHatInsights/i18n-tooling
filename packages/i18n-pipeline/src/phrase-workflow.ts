@@ -20,6 +20,8 @@ import { overlongFeoTranslationsWarning, suggestFeoLocale } from "./feo-locale.j
 import {
   assertPhraseConfigBinding,
   decodePhraseBatchRecord,
+  FULL_GIT_COMMIT_SHA,
+  localePullRequestBranch,
   PhraseStateRecordError,
 } from "./phrase-state.js";
 import { targetAdapterId, validatePhraseWorkflowConfig } from "./phrase-config.js";
@@ -1145,7 +1147,10 @@ function makeBatchRecord(
         previousLocale?.phase === "pr-created"
           ? (previousLocale.pullRequestBranch ??
             (previousRecord
-              ? localePullRequestBranch(previousRecord.key, previousRepositoryLocale)
+              ? localePullRequestBranch(
+                  previousLocale.pullRequestBatchKey ?? previousRecord.key,
+                  previousRepositoryLocale,
+                )
               : undefined))
           : undefined;
       if (previousLocale?.phase !== "pr-created" || isClosedInvalidPullRequest(previousLocale)) {
@@ -1362,14 +1367,12 @@ function assertRefreshedJobs(
   }
 }
 
-function localePullRequestBranch(batchKey: string, repositoryLocale: string): string {
-  const localeSlug = repositoryLocale.replace(/[^A-Za-z0-9._-]+/g, "-");
-  return `i18n/phrase-${batchKey.slice(0, 16)}-${localeSlug}`;
-}
-
 function recordedPullRequestBranch(record: PhraseBatchRecord, target: PhraseTargetLocale): string {
   const locale = record.locales[target.phraseLocale];
-  return locale?.pullRequestBranch ?? localePullRequestBranch(record.key, target.repositoryLocale);
+  return (
+    locale?.pullRequestBranch ??
+    localePullRequestBranch(locale?.pullRequestBatchKey ?? record.key, target.repositoryLocale)
+  );
 }
 
 function assertRecordedPullRequestHead(
@@ -1562,8 +1565,11 @@ export class PhraseWorkflow {
           }
         : {};
     assertExpectedWorkflowConfig(input.config, pins);
-    if (!input.repository.trim() || !input.baseRef.trim() || !input.sourceCommit.trim()) {
-      throw new TypeError("Repository, PR base ref, and source commit are required");
+    if (!input.repository.trim() || !input.baseRef.trim()) {
+      throw new TypeError("Repository and PR base ref are required");
+    }
+    if (typeof input.sourceCommit !== "string" || !FULL_GIT_COMMIT_SHA.test(input.sourceCommit)) {
+      throw new TypeError("Source commit must be a full lowercase 40-hex Git SHA");
     }
     if (!input.sourceBytes.byteLength) throw new TypeError("Source catalog must not be empty");
 

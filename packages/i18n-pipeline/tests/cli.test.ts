@@ -12,6 +12,8 @@ import {
   type PhraseReconcileResult,
 } from "../src/phrase-workflow.js";
 
+const submitCommit = "abc1234" + "a".repeat(33);
+
 let projectRoot: string | undefined;
 let outsideRoot: string | undefined;
 
@@ -921,7 +923,7 @@ objects:
         GITHUB_TOKEN: "run-token",
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF_NAME: "phrase-pilot",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
       },
       stdout: () => undefined,
       stderr: (message) => errors.push(message),
@@ -1265,7 +1267,7 @@ objects:
       const url = input instanceof Request ? input.url : String(input);
       const method = (init?.method ?? "GET").toUpperCase();
 
-      if (url.includes("/contents/locales/en.json?ref=abc123")) {
+      if (url.includes(`/contents/locales/en.json?ref=${submitCommit}`)) {
         return new Response(
           JSON.stringify({
             type: "file",
@@ -1360,7 +1362,7 @@ objects:
           GITHUB_TOKEN: "run-token",
           GITHUB_REPOSITORY: "example/app",
           GITHUB_REF: "refs/heads/main",
-          GITHUB_SHA: "abc123",
+          GITHUB_SHA: submitCommit,
           GITHUB_STEP_SUMMARY: summaryPath,
         },
         fetch,
@@ -1430,7 +1432,7 @@ objects:
           GITHUB_TOKEN: "run-token",
           GITHUB_REPOSITORY: "example/app",
           GITHUB_REF: "refs/heads/main",
-          GITHUB_SHA: "abc1234ffff",
+          GITHUB_SHA: submitCommit,
           GITHUB_STEP_SUMMARY: summaryPath,
         },
         stdout: (message) => stdout.push(message),
@@ -1596,7 +1598,7 @@ objects:
               GITHUB_TOKEN: "run-token",
               GITHUB_REPOSITORY: "example/app",
               GITHUB_REF: "refs/heads/main",
-              GITHUB_SHA: "abc123",
+              GITHUB_SHA: submitCommit,
             },
             fetch,
             stdout: (message) => output.push(message),
@@ -1644,7 +1646,7 @@ objects:
         GITHUB_TOKEN: "run-token",
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF: "refs/heads/phrase-pilot",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
       },
       fetch: async (input) => {
         calls.push(input instanceof Request ? input.url : String(input));
@@ -1659,7 +1661,7 @@ objects:
       "Source bytes do not match the source file at the requested commit",
     );
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain("/contents/deploy/frontend.yaml?ref=abc123");
+    expect(calls[0]).toContain(`/contents/deploy/frontend.yaml?ref=${submitCommit}`);
     expect(calls[0]).not.toContain("insights-rbac-ui-feo-frontend-en.json");
   });
 
@@ -2302,6 +2304,7 @@ objects:
 
   it.each([
     ["jobs", { jobs: undefined }],
+    ["uid", { jobs: [{ uid: "job-\uD800", targetLang: "fr", workflowLevel: 1 }] }],
     ["repository", { repository: "example/other" }],
     ["outputPath", {}],
   ])(
@@ -2409,7 +2412,7 @@ objects:
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF: "refs/pull/12/merge",
         GITHUB_REF_NAME: "12/merge",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
         I18N_BASE_REF: "",
       },
       fetch: async (input) => {

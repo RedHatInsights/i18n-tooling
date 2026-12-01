@@ -1,6 +1,7 @@
 import {
   assertGitRef,
   decodePhraseBatchRecord,
+  FULL_GIT_COMMIT_SHA,
   GITHUB_PULL_REQUEST_ORIGIN,
   phrasePullRequestNumber,
   PhraseStateRecordError,
@@ -469,7 +470,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     }
     assertGitRef(input.baseRef);
     assertGitRef(input.branch);
-    if (!/^[0-9a-f]{40}$/.test(input.baseCommit)) {
+    if (!FULL_GIT_COMMIT_SHA.test(input.baseCommit)) {
       throw new TypeError("Phrase PR base commit must be a full commit SHA");
     }
     const existing = await this.findPullRequests(input.branch, input.baseRef);
