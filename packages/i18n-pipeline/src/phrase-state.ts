@@ -17,6 +17,19 @@ export class PhraseStateRecordError extends Error {
 }
 
 export const GITHUB_PULL_REQUEST_ORIGIN = "https://github.com";
+export const FULL_GIT_COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+function localeBranchPrefix(batchKey: string): string {
+  return `i18n/phrase-${batchKey.slice(0, 16)}-`;
+}
+
+function localeBranchSlug(repositoryLocale: string): string {
+  return repositoryLocale.replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+export function localePullRequestBranch(batchKey: string, repositoryLocale: string): string {
+  return `${localeBranchPrefix(batchKey)}${localeBranchSlug(repositoryLocale)}`;
+}
 
 export function assertGitRef(ref: string): void {
   if (
@@ -56,8 +69,15 @@ function shape<T>(fields: Fields<T>) {
   };
 }
 
+function assertWellFormed(value: unknown, path: string): void {
+  if (typeof value === "string" && !value.isWellFormed()) {
+    throw new PhraseStateRecordError(path, "must contain well-formed Unicode");
+  }
+}
+
 function requireValue(description: string, matches: (value: unknown) => boolean): Check {
   return (value, path) => {
+    assertWellFormed(value, path);
     if (!matches(value)) throw new PhraseStateRecordError(path, `must be ${description}`);
     return value;
   };
@@ -75,7 +95,7 @@ const text = requireValue(
 );
 const pattern = (description: string, expression: RegExp) =>
   requireValue(description, (value) => typeof value === "string" && expression.test(value));
-const sha = pattern("a 40-hex commit SHA", /^[0-9a-f]{40}$/i);
+const sha = pattern("a full lowercase 40-hex Git SHA", FULL_GIT_COMMIT_SHA);
 const digest = pattern("a 64-hex digest", /^[0-9a-f]{64}$/);
 const timestamp = requireValue(
   "a timestamp",
@@ -92,6 +112,19 @@ function array<T>(value: unknown, path: string, check: (entry: unknown, path: st
   return Array.from(value, (entry, index) => check(entry, `${path}[${index}]`));
 }
 const strings: Check = (value, path) => array(value, path, string);
+function adapterOptions(value: unknown, path: string): Record<string, unknown> {
+  const options = object(value, path);
+  // Options are open-ended adapter data. Walk only this decoded field, not unknown extras.
+  const objects = new Set<object>([options]);
+  for (const entry of objects) {
+    for (const [key, child] of Object.entries(entry)) {
+      assertWellFormed(key, path);
+      assertWellFormed(child, path);
+      if (typeof child === "object" && child !== null) objects.add(child);
+    }
+  }
+  return options;
+}
 const repoPath: Check = (value, path) => {
   text(value, path);
   try {
@@ -112,7 +145,7 @@ const source = shape<PhraseWorkflowConfig["sourceCatalog"]>({
   filename: pattern("a file name, not a path", /^[^\\/]+$/),
   adapter: text,
   locale: text,
-  options: optional(object),
+  options: optional(adapterOptions),
   importSettingsUid: optional(string),
   useProjectFileImportSettings: optional(boolean),
 });
@@ -134,23 +167,29 @@ const configShape = shape<PhraseWorkflowConfig>({
   region: oneOf("eu", "us"),
   sourceCatalog: source,
   targetAdapter: optional(string),
-  targetOptions: optional(object),
+  targetOptions: optional(adapterOptions),
   frontendTemplate: optional(frontend),
   targetLocales: (value, path) => array(value, path, target),
   completionPolicy: completion,
 });
 
+function canonicalFeoLocale(id: string): string {
+  return suggestFeoLocale(id) ?? id;
+}
+
 function decodeConfig(value: unknown, path: string): PhraseWorkflowConfig {
   const config = configShape(value, path);
-  if (config.frontendTemplate) {
-    // Preserve the stored spelling and its branch; only the validation copy is canonical.
-    for (const locale of config.targetLocales) {
-      locale.repositoryLocale =
-        suggestFeoLocale(locale.repositoryLocale) ?? locale.repositoryLocale;
-    }
-  }
   try {
-    validatePhraseWorkflowConfig(config);
+    validatePhraseWorkflowConfig({
+      ...config,
+      // Preserve the stored spelling and its branch; only the validation copy is canonical.
+      targetLocales: config.frontendTemplate
+        ? config.targetLocales.map((locale) => ({
+            ...locale,
+            repositoryLocale: canonicalFeoLocale(locale.repositoryLocale),
+          }))
+        : config.targetLocales,
+    });
   } catch {
     // Config validation messages can quote stored values; do not print them in Actions logs.
     throw new PhraseStateRecordError(path, "invalid workflow config");
@@ -172,15 +211,15 @@ export function assertPhraseConfigBinding(
     mismatch("config.frontendTemplate.path");
   }
   if (
-    record.config.frontendTemplate?.generateSourceCatalog !==
-    current.frontendTemplate?.generateSourceCatalog
+    Boolean(record.config.frontendTemplate?.generateSourceCatalog) !==
+    Boolean(current.frontendTemplate?.generateSourceCatalog)
   ) {
     mismatch("config.frontendTemplate.generateSourceCatalog");
   }
   const currentTargets = new Map(
     current.targetLocales.map((target) => [target.phraseLocale, target]),
   );
-  const localeId = (id: string) => (current.frontendTemplate ? (suggestFeoLocale(id) ?? id) : id);
+  const localeId = (id: string) => (current.frontendTemplate ? canonicalFeoLocale(id) : id);
   for (const target of record.config.targetLocales) {
     const configured = currentTargets.get(target.phraseLocale);
     if (!configured)
@@ -276,7 +315,7 @@ export function decodePhraseBatchRecord(
 }
 
 function decodeV1(record: Record<string, unknown>, key: string, origin: string): PhraseBatchRecord {
-  const fields: Omit<Fields<PhraseBatchRecord>, "schema" | "config" | "locales"> = {
+  const fields: Omit<Fields<PhraseBatchRecord>, "schema" | "config" | "locales" | "jobs"> = {
     key: (value, path) => {
       digest(value, path);
       if (value !== key) throw new PhraseStateRecordError(path, "does not match the batch key");
@@ -303,9 +342,6 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
     sourceCommit: sha,
     sourceDigest: digest,
     createdAt: timestamp,
-    jobs: (value, path) => {
-      array(value, path, job);
-    },
     warningCount: integer,
     importAsyncRequestId: optional(string),
     failureReason: optional(string),
@@ -317,12 +353,37 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
   const locales = object(record.locales, "locales");
   const config = decodeConfig(record.config, "config");
   for (const [field, check] of Object.entries(fields)) check(record[field], field);
-  const knownLocales = new Set(config.targetLocales.map(({ phraseLocale }) => phraseLocale));
+  const knownLocales = new Map(
+    config.targetLocales.map(({ phraseLocale, repositoryLocale }) => [
+      phraseLocale,
+      repositoryLocale,
+    ]),
+  );
+  array(record.jobs, "jobs", (value, path) => {
+    if (!knownLocales.has(job(value, path).targetLang)) {
+      throw new PhraseStateRecordError(`${path}.targetLang`, "is not in config.targetLocales");
+    }
+  });
   const checkLocale = localeShape(record.repository as string, origin);
   for (const [locale, value] of Object.entries(locales)) {
-    if (!knownLocales.has(locale))
+    const repositoryLocale = knownLocales.get(locale);
+    if (repositoryLocale === undefined)
       throw new PhraseStateRecordError("locales", "contains an entry not in config.targetLocales");
-    checkLocale(value, "locales entry");
+    const { pullRequestBranch, pullRequestBatchKey } = checkLocale(value, "locales entry");
+    if (pullRequestBranch !== undefined) {
+      const prefix = localeBranchPrefix(pullRequestBatchKey ?? key);
+      const suffix = pullRequestBranch.slice(prefix.length);
+      const matchesLocale =
+        suffix.toLowerCase() === localeBranchSlug(repositoryLocale).toLowerCase() ||
+        (config.frontendTemplate &&
+          canonicalFeoLocale(suffix) === canonicalFeoLocale(repositoryLocale));
+      if (!pullRequestBranch.startsWith(prefix) || !matchesLocale) {
+        throw new PhraseStateRecordError(
+          "locales entry.pullRequestBranch",
+          "does not match the locale and owning batch",
+        );
+      }
+    }
   }
   return record as unknown as PhraseBatchRecord;
 }

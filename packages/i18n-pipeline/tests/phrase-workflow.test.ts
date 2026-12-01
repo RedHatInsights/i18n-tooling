@@ -870,10 +870,12 @@ describe("serialized Phrase submissions", () => {
         JSON.stringify({ greeting: { defaultMessage: message } }),
       );
       s.repository.baseSourceBytes = bytes;
-      return { ...s.input, sourceCommit: message, sourceBytes: bytes };
+      const sourceCommit = createHash("sha1").update(bytes).digest("hex");
+      return { ...s.input, sourceCommit, sourceBytes: bytes };
     };
-    expect((await s.workflow.submitWithOutcome(newer("second"))).deferred?.sourceCommit).toBe(
-      "second",
+    const second = newer("second");
+    expect((await s.workflow.submitWithOutcome(second)).deferred?.sourceCommit).toBe(
+      second.sourceCommit,
     );
     s.phrase.jobStatuses.set("job-fr", "COMPLETED");
     expect((await s.workflow.submitWithOutcome(newer("third"))).deferred?.kind).toBe("in-progress");
@@ -889,7 +891,7 @@ describe("serialized Phrase submissions", () => {
     const latest = newer("latest");
     const next = await s.workflow.submitWithOutcome(latest);
     expect(next.createdThisRun).toBe(true);
-    expect(next.batch.sourceCommit).toBe("latest");
+    expect(next.batch.sourceCommit).toBe(latest.sourceCommit);
     expect(s.phrase.createJobCalls).toBe(2);
     expect((await s.workflow.submitWithOutcome(latest)).createdThisRun).toBe(false);
     expect(s.phrase.createJobCalls).toBe(2);
@@ -2659,7 +2661,12 @@ describe("PhraseWorkflow submission", () => {
     const retried = await workflow.submit({ ...input, retryFailed: true });
 
     expect(retried.phase).toBe("importing");
-    expect(retried.locales.fr?.phase).toBe("pr-created");
+    expect(retried.locales.fr).toMatchObject({
+      phase: "pr-created",
+      pullRequestBatchKey: parent!.record.key,
+      pullRequestBranch: frenchBranch,
+    });
+    expect(retried.key).not.toBe(parent!.record.key);
 
     phrase.targetBytesByJob.set("job-fr", new TextEncoder().encode('{"greeting":"Salut {name}"}'));
     const results = await workflow.reconcile();
@@ -4600,9 +4607,14 @@ describe("PhraseWorkflow submission", () => {
     expect(report).toContain("> [!WARNING]");
     expect(report).toContain("| **W1** | — |");
     expect(report).toContain("fall back to English: searchEntries.users.title");
+    const next = await workflow.reconcile({ config: zhConfig, repository: "example/app" });
+    expect(next[0]?.phase).toBe("pr-created");
+    expect(
+      (await state.readBatch(stored!.record.key))?.record.locales.zh_cn?.pullRequestBranch,
+    ).toBe(pullRequest?.branch);
   });
 
-  it("preserves an implicit legacy PR branch when resubmitting canonical FEO config", async () => {
+  it("reconciles the literal iw branch after resubmitting canonical he FEO config", async () => {
     const template =
       "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      module:\n        defaultDocumentTitle: Home\n";
     const source = new TextEncoder().encode(
@@ -4661,7 +4673,12 @@ describe("PhraseWorkflow submission", () => {
     phrase.targetBytes = new TextEncoder().encode(
       '{"module.defaultDocumentTitle":"Updated Hebrew home"}',
     );
-    const results = await workflow.reconcile();
+    const adopted = (await state.listBatches())[0]!.record;
+    expect(adopted.config.targetLocales[0]?.repositoryLocale).toBe("he");
+    const results = await workflow.reconcile({
+      config: canonicalConfig,
+      repository: input.repository,
+    });
 
     expect(results.find((result) => result.phraseLocale === "he")?.phase).toBe("pr-created");
     expect((await state.listBatches())[0]!.record.locales.he!.pullRequestBranch).toBe(
@@ -5229,7 +5246,95 @@ describe("PhraseWorkflow submission", () => {
     expect(phrase.targetDownloadCalls).toBe(1);
   });
 
-  it.each(["locales", "jobs", "config", "phase"] as const)(
+  it.each(["abc123", "A".repeat(40), "refs/heads/main", ""])(
+    "rejects invalid source commit %j before a submission can write state or send a job",
+    async (sourceCommit) => {
+      const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
+      await expect(workflow.submit({ ...input, sourceCommit })).rejects.toThrow(
+        "Source commit must be a full lowercase 40-hex Git SHA",
+      );
+      expect(state.writes).toBe(0);
+      expect(phrase.createJobCalls).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "quarantines swapped fr/de PRs before mutations (binding: %s)",
+    async (bindConfig) => {
+      const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...config,
+        targetLocales: [
+          ...config.targetLocales,
+          { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
+        ],
+      };
+      phrase.expectedTargetLangs = ["fr", "de"];
+      phrase.jobParts[1] = { uid: "job-de", targetLang: "de", workflowLevel: 1 };
+      phrase.targetBytesByJob.set(
+        "job-de",
+        new TextEncoder().encode('{"greeting":"Hallo {name}"}'),
+      );
+      const batch = await workflow.submit(input);
+      expect((await workflow.reconcile()).map(({ phase }) => phase)).toEqual([
+        "pr-created",
+        "pr-created",
+      ]);
+      const { record } = state.records.get(batch.key)!;
+      [record.locales.fr, record.locales.de] = [record.locales.de!, record.locales.fr!];
+      const before = structuredClone(state.records.get(batch.key));
+      const writes = state.writes;
+      const prReads = repository.pullRequestStateCalls;
+      const downloads = phrase.targetDownloadCalls;
+
+      expect(
+        await workflow.reconcile(
+          bindConfig ? { config: input.config, repository: input.repository } : {},
+        ),
+      ).toEqual([
+        {
+          batchKey: batch.key,
+          phase: "failed",
+          reason: expect.stringContaining("pullRequestBranch"),
+        },
+      ]);
+      expect(await state.readBatch(batch.key)).toEqual(before);
+      expect(state.writes).toBe(writes);
+      expect(repository.pullRequestStateCalls).toBe(prReads);
+      expect(phrase.targetDownloadCalls).toBe(downloads);
+    },
+  );
+
+  it.each([false, undefined])(
+    "treats omitted and false generateSourceCatalog alike (stored: %s)",
+    async (storedFlag) => {
+      const template =
+        "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      module:\n        defaultDocumentTitle: Home\n";
+      const workflowConfig: PhraseWorkflowConfig = {
+        ...config,
+        frontendTemplate: {
+          path: "deploy/frontend.yaml",
+          ...(storedFlag === undefined ? { generateSourceCatalog: false } : {}),
+        },
+      };
+      const { batch, state, workflow } = await makeFindingsScenario(
+        { "module.defaultDocumentTitle": { defaultMessage: "Home" } },
+        { "module.defaultDocumentTitle": "Accueil" },
+        workflowConfig,
+        template,
+      );
+      state.records.get(batch.key)!.record.config.frontendTemplate = {
+        path: "deploy/frontend.yaml",
+        ...(storedFlag === false ? { generateSourceCatalog: false } : {}),
+      };
+
+      expect(
+        await workflow.reconcile({ config: workflowConfig, repository: "example/app" }),
+      ).toEqual([expect.objectContaining({ batchKey: batch.key, phase: "pr-created" })]);
+    },
+  );
+
+  it.each(["locales", "jobs", "config", "phase", "uid"] as const)(
     "quarantines malformed %s from a custom store and advances the healthy batch",
     async (field) => {
       const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
@@ -5237,6 +5342,7 @@ describe("PhraseWorkflow submission", () => {
       const healthy = await workflow.submit({ ...input, baseRef: "release" });
       const stored = state.records.get(corrupt.key)!;
       if (field === "phase") Object.assign(stored.record, { phase: "invalid" });
+      else if (field === "uid") stored.record.jobs[0]!.uid = "job-\uD800";
       else Reflect.deleteProperty(stored.record, field);
       const before = structuredClone(stored);
 
@@ -6900,28 +7006,17 @@ describe("PhraseWorkflow submission", () => {
   );
 
   it("fails safely when Phrase omits a requested target locale job", async () => {
-    const state = new MemoryStateStore();
-    const phrase = new FakePhrase();
+    const { phrase, workflow, input } = makeJapaneseWorkflowScenario();
     phrase.jobParts = [{ uid: "job-ja", targetLang: "ja", workflowLevel: 1 }];
-    const workflow = new PhraseWorkflow({
-      phrase,
-      state,
-      repository: new FakeRepository(),
-      catalogAdapters: new CatalogAdapterRegistry(),
-    });
-    await workflow.submit({
-      repository: "example/app",
-      baseRef: "phrase-pilot",
-      sourceCommit: sourceCommitSha,
-      sourceBytes,
-      config,
-    });
-    phrase.jobStatus = "COMPLETED";
+    phrase.jobStatus = "NEW";
+    await workflow.submit(input);
 
     const results = await workflow.reconcile();
 
-    expect(results[0]?.phase).toBe("failed");
-    expect(results[0]?.reason).toMatch(/no job part for this target locale/);
+    expect(results.find(({ phraseLocale }) => phraseLocale === "fr")).toMatchObject({
+      phase: "failed",
+      reason: expect.stringContaining("no job part for this target locale"),
+    });
     expect(phrase.targetDownloadCalls).toBe(0);
   });
 

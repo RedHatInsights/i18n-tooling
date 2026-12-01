@@ -131,10 +131,47 @@ describe("Phrase batch state decoder", () => {
     ],
     ["baseRef", { baseRef: "refs/heads/../main" }],
     ["sourceCommit", { sourceCommit: "abc123" }],
+    ["sourceCommit", { sourceCommit: "A".repeat(40) }],
+    ["baseRef", { baseRef: "main\uD800" }],
+    ["failureReason", { failureReason: "\uDC00" }],
+    ["jobs[0].uid", { jobs: [{ uid: "\uD800", targetLang: "fr", workflowLevel: 1 }] }],
+    ["jobs[0].targetLang", { jobs: [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }] }],
+    [
+      "locales entry.validationWarnings[0]",
+      { locales: { fr: { phase: "pending", validationWarnings: ["\uD800"] } } },
+    ],
   ])("rejects invalid %s", (path, overrides) => {
     const record = { ...batchRecord(), ...overrides };
     expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(PhraseStateRecordError);
     expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(path);
+  });
+
+  it("rejects malformed Unicode in nested adapter options", () => {
+    const record = batchRecord();
+    record.config.sourceCatalog.options = { custom: ["\uD800"] };
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "config.sourceCatalog.options",
+    );
+  });
+
+  it.each(["i18n/phrase-bbbbbbbbbbbbbbbb-fr", "i18n/phrase-aaaaaaaaaaaaaaaa-iw"])(
+    "rejects the wrong batch prefix or a non-FEO alias: %s",
+    (branch) => {
+      const record = batchRecord();
+      if (branch.endsWith("-iw")) record.config.targetLocales[0]!.repositoryLocale = "he";
+      record.locales.fr!.pullRequestBranch = branch;
+      expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+        "locales entry.pullRequestBranch",
+      );
+    },
+  );
+
+  it("accepts a case-insensitive non-FEO branch slug and a valid surrogate pair", () => {
+    const record = batchRecord();
+    record.config.targetLocales[0]!.repositoryLocale = "fr-CA";
+    record.locales.fr!.pullRequestBranch = "i18n/phrase-aaaaaaaaaaaaaaaa-fr-ca";
+    record.jobs = [{ uid: "job-😀", targetLang: "fr", workflowLevel: 1 }];
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
   });
 
   it("validates PR URLs against the configured GitHub Enterprise origin", () => {
