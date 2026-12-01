@@ -1,4 +1,10 @@
 import {
+  assertGitRef,
+  decodePhraseBatchRecord,
+  GITHUB_PULL_REQUEST_ORIGIN,
+  PhraseStateRecordError,
+} from "./phrase-state.js";
+import {
   PhraseBatchStateConflictError,
   PhraseRepositoryError,
   PhraseReviewerOwnedBranchError,
@@ -123,25 +129,12 @@ function assertRepositoryPath(path: string): void {
   }
 }
 
-function assertGitRef(ref: string): void {
-  if (
-    !nonEmptyString(ref) ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref.includes("..") ||
-    ref.includes("\\") ||
-    [" ", "~", "^", ":", "?", "*", "["].some((character) => ref.includes(character)) ||
-    ref.includes("@{")
-  ) {
-    throw new TypeError("Invalid Git ref name");
-  }
-}
-
 export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWorkflowRepository {
   private readonly fetcher: typeof globalThis.fetch;
   private readonly requestTimeoutMs: number;
   private readonly apiUrl: string;
   private readonly graphqlUrl: string;
+  readonly pullRequestOrigin: string;
   private readonly stateDirectory: string;
   private readonly repositoryPath: string;
   private readonly owner: string;
@@ -163,6 +156,9 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     this.stateDirectory = stateDirectory.replace(/\/+$/g, "");
     this.apiUrl = (options.apiUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.graphqlUrl = `${this.apiUrl.replace(/\/api\/v3$/, "/api")}/graphql`;
+    this.pullRequestOrigin = this.apiUrl.endsWith("/api/v3")
+      ? new URL(this.apiUrl).origin
+      : GITHUB_PULL_REQUEST_ORIGIN;
     this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
   }
@@ -245,12 +241,14 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     try {
       value = JSON.parse(new TextDecoder().decode(file.bytes)) as unknown;
     } catch {
-      throw new GitHubRepositoryError("Phrase state file is not valid JSON", 500);
+      throw Object.assign(new GitHubRepositoryError("Phrase state file is not valid JSON", 500), {
+        cause: new PhraseStateRecordError("record", "not valid JSON"),
+      });
     }
-    if (!isRecord(value) || value.schema !== 1 || value.key !== key) {
-      throw new GitHubRepositoryError("Phrase state file has an invalid schema or key", 500);
-    }
-    return { record: value as unknown as PhraseBatchRecord, revision: file.sha };
+    return {
+      record: decodePhraseBatchRecord(value, key, this.pullRequestOrigin),
+      revision: file.sha,
+    };
   }
 
   /**
