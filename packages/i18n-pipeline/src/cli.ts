@@ -142,7 +142,7 @@ Options:
 Options:
   --repository <owner/name>        GitHub repository (default: GITHUB_REPOSITORY)
   --base-ref <branch>              PR base branch (default: branch from GITHUB_REF)
-  --source-commit <sha>            Source revision (default: GITHUB_SHA)
+  --source-commit <sha>            Full lowercase 40-hex source SHA (default: GITHUB_SHA)
   --config <path>                  TMS JSON config path
   --retry-failed                   Retry failed locales or a failed batch for this source
   --expect-project <uid>           Require this Phrase project UID
