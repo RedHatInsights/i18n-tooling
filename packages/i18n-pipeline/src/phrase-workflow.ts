@@ -2751,6 +2751,19 @@ export class PhraseWorkflow {
       throw error;
     }
 
+    const configuredLocales = new Set(
+      record.config.targetLocales.map(({ phraseLocale }) => phraseLocale),
+    );
+    const unexpectedJob = created.jobs.find(({ targetLang }) => !configuredLocales.has(targetLang));
+    if (unexpectedJob) {
+      // Phrase may already have created jobs. Keep the reservation for recovery without recording
+      // an invalid response or treating it as a definitive failure before job creation.
+      record.phase = "unknown";
+      record.failureReason = `Phrase returned an unexpected targetLang: ${JSON.stringify(unexpectedJob.targetLang)}`;
+      await this.dependencies.state.updateBatch(record, revision);
+      throw new PhraseWorkflowError(record.failureReason, key);
+    }
+
     const carriedJobs = [...record.jobs];
     const combinedJobs = [...carriedJobs, ...created.jobs];
     record.importAsyncRequestId = created.asyncRequest.id;
