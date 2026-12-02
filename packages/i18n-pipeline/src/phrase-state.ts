@@ -355,6 +355,11 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
   const config = decodeConfig(record.config, "config");
   for (const [field, check] of Object.entries(fields)) check(record[field], field);
   const batch = record as unknown as PhraseBatchRecord;
+  const identity = batchIdentity(batch, batch.sourceDigest);
+  const attempt = batch.attempt ?? 0;
+  if (key !== batchKey(identity, attempt)) {
+    throw new PhraseStateRecordError("key", "does not match the submission identity");
+  }
   const knownLocales = new Set(config.targetLocales.map(({ phraseLocale }) => phraseLocale));
   array(record.jobs, "jobs", (value, path) => {
     if (!knownLocales.has(job(value, path).targetLang)) {
@@ -369,9 +374,8 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
     const { pullRequestBranch, pullRequestBatchKey } = checkLocale(value, "locales entry");
     if (pullRequestBatchKey !== undefined) {
       if (!allowedPullRequestBatchKeys) {
-        const identity = batchIdentity(batch, batch.sourceDigest);
         // A PR can survive multiple retries. Never hash more attempts than submit can create.
-        const attempts = Math.min((batch.attempt ?? 0) + 1, MAX_SUBMISSION_ATTEMPTS);
+        const attempts = Math.min(attempt + 1, MAX_SUBMISSION_ATTEMPTS);
         allowedPullRequestBatchKeys = new Set(
           Array.from({ length: attempts }, (_, attempt) => batchKey(identity, attempt)),
         );
