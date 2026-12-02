@@ -10,6 +10,7 @@ import {
   type PhraseWorkflowDependencies,
   type PhraseSubmitInput,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
 const sourceBytes = new TextEncoder().encode(
   '{"greeting":{"defaultMessage":"Hello {name}","description":"Greeting"}}',
@@ -418,12 +419,17 @@ describe("recorded Phrase pull request identity", () => {
 
   it("does not comment on or close an unrelated same-repo PR during supersession", async () => {
     const { github, state, workflow, batchKey } = await createHarness();
-    const old = (await state.readBatch(batchKey))!.record;
-    old.key = "a".repeat(64);
-    old.phase = "superseded";
-    old.sourceCommit = "b".repeat(40);
-    old.createdAt = "2025-10-01T00:00:00Z";
-    old.locales.fr!.pullRequestUrl = "https://github.com/example/app/pull/43";
+    const old = withDerivedKey({
+      ...(await state.readBatch(batchKey))!.record,
+      sourceDigest: "b".repeat(64),
+      phase: "superseded" as const,
+      sourceCommit: "b".repeat(40),
+      createdAt: "2025-10-01T00:00:00Z",
+    });
+    const locale = old.locales.fr!;
+    locale.pullRequestUrl = "https://github.com/example/app/pull/43";
+    locale.pullRequestBatchKey = old.key;
+    locale.pullRequestBranch = `i18n/phrase-${old.key.slice(0, 16)}-fr`;
     await state.createBatch(old);
     github.pullRequests.set(43, { ...github.pullRequests.get(42)!, headRef: "feature/unrelated" });
     github.mutations.length = 0;

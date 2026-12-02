@@ -10,6 +10,7 @@ import {
   type PhraseLocalePullRequest,
   type PhraseLocalePullRequestUpdate,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
 const baseCommitSha = "a".repeat(40);
 const noToolingCommitWrite = async (_pendingSha: string, _previousHeadSha: string | null) => {};
@@ -37,15 +38,14 @@ function commitDetails(sha: string, options: { paths?: string[] } = {}) {
   };
 }
 
-function batchRecord(key = "a".repeat(64)): PhraseBatchRecord {
-  return {
+function batchRecord(sourceDigest = "b".repeat(64)): PhraseBatchRecord {
+  return withDerivedKey<Omit<PhraseBatchRecord, "key">>({
     schema: 1,
-    key,
     phase: "creating",
     repository: "example/app",
     baseRef: "phrase-pilot",
     sourceCommit: baseCommitSha,
-    sourceDigest: "b".repeat(64),
+    sourceDigest,
     config: {
       projectUid: "project-uid",
       region: "us",
@@ -64,13 +64,14 @@ function batchRecord(key = "a".repeat(64)): PhraseBatchRecord {
     jobs: [],
     warningCount: 0,
     locales: { fr: { phase: "pending" } },
-  };
+  });
 }
 
 describe("Phrase batch state decoder", () => {
   it("validates a current record without dropping unknown fields", () => {
+    const batch = batchRecord();
     const record = {
-      ...batchRecord(),
+      ...batch,
       attempt: 0,
       futureField: { value: true },
       jobs: [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, futureField: true }],
@@ -78,7 +79,7 @@ describe("Phrase batch state decoder", () => {
         fr: {
           phase: "pr-created",
           pullRequestUrl: "https://github.com/example/app/pull/7",
-          pullRequestBranch: "i18n/phrase-aaaaaaaaaaaaaaaa-fr",
+          pullRequestBranch: `i18n/phrase-${batch.key.slice(0, 16)}-fr`,
           toolingCommitShas: [baseCommitSha],
           futureField: true,
         },
@@ -163,13 +164,14 @@ describe("Phrase batch state decoder", () => {
   });
 
   it("checks collisions with FEO aliases only for FEO configs", () => {
-    const record = batchRecord();
-    record.config.targetLocales.push({
+    const batch = batchRecord();
+    batch.config.targetLocales.push({
       phraseLocale: "he",
       repositoryLocale: "he",
       outputPath: "locales/he.json",
     });
-    record.locales.fr!.pullRequestBranch = "i18n/phrase-aaaaaaaaaaaaaaaa-iw";
+    const record = withDerivedKey(batch);
+    record.locales.fr!.pullRequestBranch = `i18n/phrase-${record.key.slice(0, 16)}-iw`;
     expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
     record.config.frontendTemplate = { path: "deploy/frontend.yaml" };
     expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
@@ -180,7 +182,7 @@ describe("Phrase batch state decoder", () => {
   it("accepts a case-insensitive non-FEO branch slug and a valid surrogate pair", () => {
     const record = batchRecord();
     record.config.targetLocales[0]!.repositoryLocale = "fr-CA";
-    record.locales.fr!.pullRequestBranch = "i18n/phrase-aaaaaaaaaaaaaaaa-fr-ca";
+    record.locales.fr!.pullRequestBranch = `i18n/phrase-${record.key.slice(0, 16)}-fr-ca`;
     record.jobs = [{ uid: "job-😀", targetLang: "fr", workflowLevel: 1 }];
     expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
   });
@@ -491,7 +493,7 @@ describe("GitHubPhraseRepository", () => {
     });
     expect(await repository.readSubmissionReservation(scope)).toBeUndefined();
     const first = batchRecord();
-    const second = batchRecord("b".repeat(64));
+    const second = batchRecord("c".repeat(64));
     const concurrent = await Promise.allSettled([
       repository.reserveSubmission(scope, first),
       repository.reserveSubmission(scope, second),
@@ -2154,17 +2156,15 @@ describe("GitHubPhraseRepository", () => {
       "fr",
     );
     const toolingSha = "b".repeat(40);
-    const branch = "i18n/phrase-aaaaaaaaaaaaaaaa-fr";
+    let record = batchRecord(createHash("sha256").update(source).digest("hex"));
+    const branch = `i18n/phrase-${record.key.slice(0, 16)}-fr`;
     const harness = openPullRequestHarness("reviewer-head", {
       branch,
       currentContent: '{"searchEntries.roles.title":"Rôles"}',
       compare: () => ({ status: "ahead", commits: [], files: [] }),
       additionalContentAtRef: (ref) => (ref === toolingSha ? template : reviewerYaml),
     });
-    let record = batchRecord();
     record.phase = "ready";
-    record.sourceCommit = baseCommitSha;
-    record.sourceDigest = createHash("sha256").update(source).digest("hex");
     record.config.frontendTemplate = { path: "frontend.yaml" };
     record.config.targetAdapter = "icu-json";
     record.jobs = [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "COMPLETED" }];

@@ -21,6 +21,7 @@ import {
   type PhraseWorkflowConfig,
   type PhraseWorkflowRepository,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
 const sourceCommitSha = "a".repeat(40);
 const sourceBytes = new TextEncoder().encode(
@@ -5333,57 +5334,103 @@ describe("PhraseWorkflow submission", () => {
     },
   );
 
-  it("quarantines a forged PR owner key from another submission before mutations", async () => {
-    const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
-    input.config = {
-      ...config,
-      targetLocales: [
-        { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
-      ],
-    };
-    phrase.expectedTargetLangs = ["de"];
-    phrase.jobParts = [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }];
-    const victim = await workflow.submit(input);
-    await workflow.reconcile();
-    const victimBranch = repository.pullRequests[0]!.branch;
-    const victimHead = repository.branchHeads.get(victimBranch)!;
+  it.each([false, true])(
+    "quarantines a forged PR owner key before mutations (copied source digest: %s)",
+    async (copyDigest) => {
+      const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...config,
+        targetLocales: [
+          { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
+        ],
+      };
+      phrase.expectedTargetLangs = ["de"];
+      phrase.jobParts = [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }];
+      const victim = await workflow.submit(input);
+      await workflow.reconcile();
+      const victimBranch = repository.pullRequests[0]!.branch;
+      const victimHead = repository.branchHeads.get(victimBranch)!;
 
-    // The recorded PR is live in this repository, even if its batch is not in this state store.
-    const state = new MemoryStateStore();
-    const otherWorkflow = new PhraseWorkflow({
-      phrase,
-      state,
-      repository,
-      catalogAdapters: new CatalogAdapterRegistry(),
-    });
-    const other = await otherWorkflow.submit({ ...input, baseRef: "another-base" });
-    state.records.get(other.key)!.record.locales.de = {
-      phase: "pr-created",
-      pullRequestUrl: "https://github.com/example/app/pull/42",
-      pullRequestBatchKey: victim.key,
-      pullRequestBranch: victimBranch,
-      toolingCommitSha: victimHead,
-    };
-    phrase.targetBytes = new TextEncoder().encode('{"greeting":"Hallo {name}"}');
-    const before = await state.readBatch(other.key);
+      // The recorded PR is live in this repository, even if its batch is not in this state store.
+      const state = new MemoryStateStore();
+      const otherWorkflow = new PhraseWorkflow({
+        phrase,
+        state,
+        repository,
+        catalogAdapters: new CatalogAdapterRegistry(),
+      });
+      const otherSource = new TextEncoder().encode('{"greeting":{"defaultMessage":"Hi {name}"}}');
+      const otherCommit = "b".repeat(40);
+      repository.onReadFile = (_path, ref) => (ref === otherCommit ? otherSource : sourceBytes);
+      const other = await otherWorkflow.submit({
+        ...input,
+        sourceBytes: otherSource,
+        sourceCommit: otherCommit,
+      });
+      repository.onReadFile = undefined;
+      expect(other.key).not.toBe(victim.key);
+      const forged = state.records.get(other.key)!.record;
+      if (copyDigest) {
+        forged.sourceDigest = victim.sourceDigest;
+        forged.sourceCommit = victim.sourceCommit;
+      }
+      forged.locales.de = {
+        phase: "pr-created",
+        pullRequestUrl: "https://github.com/example/app/pull/42",
+        pullRequestBatchKey: victim.key,
+        pullRequestBranch: victimBranch,
+        toolingCommitSha: victimHead,
+      };
+      phrase.targetBytes = new TextEncoder().encode('{"greeting":"Hallo {name}"}');
+      const before = await state.readBatch(other.key);
+      const writes = state.writes;
+      const prReads = repository.pullRequestStateCalls;
+      const prBodies = new Map(repository.pullRequestBodies);
+      const prComments = [...repository.pullRequestComments];
+      const downloads = phrase.targetDownloadCalls;
+
+      expect(
+        await otherWorkflow.reconcile({ config: input.config, repository: input.repository }),
+      ).toEqual([
+        {
+          batchKey: other.key,
+          phase: "failed",
+          reason: expect.stringContaining(
+            copyDigest ? "key: does not match the submission identity" : "pullRequestBatchKey",
+          ),
+        },
+      ]);
+      expect(await state.readBatch(other.key)).toEqual(before);
+      expect(state.writes).toBe(writes);
+      expect(repository.pullRequestStateCalls).toBe(prReads);
+      expect(repository.branchHeads.get(victimBranch)).toBe(victimHead);
+      expect(repository.pullRequests).toHaveLength(1);
+      expect(repository.pullRequestBodies).toEqual(prBodies);
+      expect(repository.pullRequestComments).toEqual(prComments);
+      expect(repository.closePullRequestCalls).toEqual([]);
+      expect(phrase.targetDownloadCalls).toBe(downloads);
+    },
+  );
+
+  it("quarantines an edited batch identity even before any PR exists", async () => {
+    const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+    const batch = await workflow.submit(input);
+    state.records.get(batch.key)!.record.baseRef = "unrelated-base";
+    const before = await state.readBatch(batch.key);
     const writes = state.writes;
-    const prReads = repository.pullRequestStateCalls;
-    const downloads = phrase.targetDownloadCalls;
+    const jobReads = phrase.getJobCalls.length;
 
-    expect(
-      await otherWorkflow.reconcile({ config: input.config, repository: input.repository }),
-    ).toEqual([
+    expect(await workflow.reconcile()).toEqual([
       {
-        batchKey: other.key,
+        batchKey: batch.key,
         phase: "failed",
-        reason: expect.stringContaining("pullRequestBatchKey"),
+        reason: "key: does not match the submission identity",
       },
     ]);
-    expect(await state.readBatch(other.key)).toEqual(before);
+    expect(await state.readBatch(batch.key)).toEqual(before);
     expect(state.writes).toBe(writes);
-    expect(repository.pullRequestStateCalls).toBe(prReads);
-    expect(repository.branchHeads.get(victimBranch)).toBe(victimHead);
-    expect(phrase.targetDownloadCalls).toBe(downloads);
+    expect(phrase.getJobCalls).toHaveLength(jobReads);
+    expect(repository.pullRequests).toEqual([]);
   });
 
   it("updates an existing non-FEO PR after renaming zh-Hans to zh-CN", async () => {
@@ -5548,8 +5595,7 @@ describe("PhraseWorkflow submission", () => {
     async (field) => {
       const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
       const batch = await workflow.submit(input);
-      const stored = state.records.get(batch.key)!;
-      const record = stored.record;
+      const record = structuredClone(batch);
       switch (field) {
         case "repository":
           record.repository = "example/other";
@@ -5564,13 +5610,18 @@ describe("PhraseWorkflow submission", () => {
           record.config.frontendTemplate = { path: ".github/workflows/x.yml" };
           break;
       }
-      const before = structuredClone(stored);
+      const mismatched = withDerivedKey(record);
+      state.records.delete(batch.key);
+      await state.createBatch(mismatched);
+      const before = await state.readBatch(mismatched.key);
       const jobCalls = phrase.getJobCalls.length;
 
       expect(
         await workflow.reconcile({ config: input.config, repository: input.repository }),
-      ).toEqual([{ batchKey: batch.key, phase: "failed", reason: expect.stringContaining(field) }]);
-      expect(await state.readBatch(batch.key)).toEqual(before);
+      ).toEqual([
+        { batchKey: mismatched.key, phase: "failed", reason: expect.stringContaining(field) },
+      ]);
+      expect(await state.readBatch(mismatched.key)).toEqual(before);
       expect(phrase.getJobCalls).toHaveLength(jobCalls);
       expect(phrase.targetDownloadCalls).toBe(0);
       expect(repository.pullRequests).toEqual([]);
@@ -5662,16 +5713,17 @@ describe("PhraseWorkflow submission", () => {
         sourceBytes,
         config,
       };
-      const terminal = await workflow.submit(input);
-      const pending = await workflow.submit({ ...input, baseRef: "release" });
-      const terminalStored = state.records.get(terminal.key)!;
-      const pendingStored = state.records.get(pending.key)!;
-      terminalStored.record.phase = terminalPhase;
-
-      for (const stored of [terminalStored, pendingStored]) {
-        if (pin === "project") stored.record.config.projectUid = "foreign-project";
-        else stored.record.config.sourceCatalog.filename = "foreign.json";
-      }
+      const foreignConfig = structuredClone(input.config);
+      if (pin === "project") foreignConfig.projectUid = "foreign-project";
+      else foreignConfig.sourceCatalog.filename = "foreign.json";
+      phrase.expectedFilename = foreignConfig.sourceCatalog.filename;
+      const terminal = await workflow.submit({ ...input, config: foreignConfig });
+      const pending = await workflow.submit({
+        ...input,
+        config: foreignConfig,
+        baseRef: "release",
+      });
+      state.records.get(terminal.key)!.record.phase = terminalPhase;
 
       const phraseEvents = [...phrase.events];
       const phraseJobCalls = [...phrase.getJobCalls];
@@ -5739,11 +5791,7 @@ describe("PhraseWorkflow submission", () => {
 
       const rejected = results.find((result) => result.batchKey === forged.key);
       expect(rejected).toMatchObject({ batchKey: forged.key, phase: "failed" });
-      expect(rejected?.reason).toContain(
-        pin === "project"
-          ? 'project UID expected "project-uid", actual "foreign-project"'
-          : 'source filename expected "translation-template.json", actual "foreign.json"',
-      );
+      expect(rejected?.reason).toBe("key: does not match the submission identity");
       expect(results).toContainEqual(
         expect.objectContaining({ batchKey: healthy.key, phase: "pr-created" }),
       );
@@ -5941,8 +5989,7 @@ describe("PhraseWorkflow submission", () => {
       expect.objectContaining({
         batchKey: submitted.key,
         phase: "failed",
-        reason:
-          'Batch config mismatch: project UID expected "project-uid", actual "foreign-project"',
+        reason: "key: does not match the submission identity",
       }),
     ]);
     expect(repository.pullRequests).toHaveLength(0);
@@ -5975,8 +6022,6 @@ describe("PhraseWorkflow submission", () => {
     });
     expect((await workflow.reconcile(pins))[0]).toMatchObject({ phase: "pr-created" });
     const stored = state.records.get(submitted.key)!;
-    // Exercise the pin check for a legacy PR with no explicit owner key to validate.
-    delete stored.record.locales.fr!.pullRequestBatchKey;
     const branch = stored.record.locales.fr?.pullRequestBranch;
     expect(branch).toBeDefined();
     const headBefore = repository.branchHeads.get(branch!);
@@ -5999,9 +6044,7 @@ describe("PhraseWorkflow submission", () => {
       expect.objectContaining({
         batchKey: submitted.key,
         phase: "failed",
-        reason: expect.stringContaining(
-          'source filename expected "translation-template.json", actual "foreign.json"',
-        ),
+        reason: "key: does not match the submission identity",
       }),
     );
     expect(repository.branchHeads.get(branch!)).toBe(headBefore);
@@ -7792,23 +7835,24 @@ describe("new locale PR assignees", () => {
       revision: current.revision,
     });
     const previousRecord = (
-      key: string,
+      source: string,
       sourceCommit: string,
       createdAt: string,
       overrides: Partial<PhraseBatchRecord> = {},
-    ): PhraseBatchRecord => ({
-      ...currentRecord,
-      key: createHash("sha256").update(key).digest("hex"),
-      phase: "completed",
-      sourceCommit:
-        sourceCommit === currentRecord.sourceCommit
-          ? sourceCommit
-          : createHash("sha1").update(sourceCommit).digest("hex"),
-      createdAt,
-      jobs: [],
-      locales: {},
-      ...overrides,
-    });
+    ): PhraseBatchRecord =>
+      withDerivedKey<PhraseBatchRecord>({
+        ...currentRecord,
+        sourceDigest: createHash("sha256").update(source).digest("hex"),
+        phase: "completed",
+        sourceCommit:
+          sourceCommit === currentRecord.sourceCommit
+            ? sourceCommit
+            : createHash("sha1").update(sourceCommit).digest("hex"),
+        createdAt,
+        jobs: [],
+        locales: {},
+        ...overrides,
+      });
     const unrelatedProject = previousRecord(
       "wrong-project",
       "wrong-project",
@@ -7871,7 +7915,7 @@ describe("PhraseWorkflow submit outcome", () => {
 });
 
 interface SupersededBatchFixtureOptions {
-  key: string;
+  sourceDigest: string;
   pullRequestUrl: string;
   createdAt: string;
   sourceCommit?: string;
@@ -7888,29 +7932,29 @@ function makeSupersededBatchFixture(
   current: PhraseBatchRecord,
   options: SupersededBatchFixtureOptions,
 ): PhraseBatchRecord {
-  const record = structuredClone(current);
-  const toolingCommitSha = options.toolingCommitSha ?? "0" + options.key.slice(0, 39);
-  record.key = options.key;
-  record.phase = options.phase ?? "superseded";
-  record.sourceCommit = options.sourceCommit ?? "1" + options.key.slice(0, 39);
-  record.sourceDigest = "c".repeat(64);
-  record.createdAt = options.createdAt;
-  record.repository = options.repository ?? current.repository;
-  record.baseRef = options.baseRef ?? current.baseRef;
-  record.config = {
-    ...record.config,
+  const fixture = structuredClone(current);
+  const toolingCommitSha = options.toolingCommitSha ?? "0" + options.sourceDigest.slice(0, 39);
+  fixture.phase = options.phase ?? "superseded";
+  fixture.sourceCommit = options.sourceCommit ?? "1" + options.sourceDigest.slice(0, 39);
+  fixture.sourceDigest = options.sourceDigest;
+  fixture.createdAt = options.createdAt;
+  fixture.repository = options.repository ?? current.repository;
+  fixture.baseRef = options.baseRef ?? current.baseRef;
+  fixture.config = {
+    ...fixture.config,
     ...(options.projectUid ? { projectUid: options.projectUid } : {}),
     sourceCatalog: {
-      ...record.config.sourceCatalog,
+      ...fixture.config.sourceCatalog,
       ...(options.sourceFilename ? { filename: options.sourceFilename } : {}),
     },
   };
+  const record = withDerivedKey(fixture);
   record.locales = {
     ...record.locales,
     fr: {
       phase: "pr-created",
       pullRequestUrl: options.pullRequestUrl,
-      pullRequestBranch: "i18n/phrase-" + options.key.slice(0, 16) + "-fr",
+      pullRequestBranch: `i18n/phrase-${record.key.slice(0, 16)}-fr`,
       toolingCommitSha,
       toolingCommitShas: [toolingCommitSha],
       ...options.locale,
@@ -7981,9 +8025,11 @@ describe("superseded locale pull requests", () => {
     const locale = first.locales.fr!;
     const branch = locale.pullRequestBranch!;
     const anchor = locale.toolingCommitSha!;
-    const child = structuredClone(first);
-    child.key = "e".repeat(64);
-    child.retryParentBatchKey = first.key;
+    const child = withDerivedKey({
+      ...structuredClone(first),
+      attempt: (first.attempt ?? 0) + 1,
+      retryParentBatchKey: first.key,
+    });
     await state.createBatch(child);
     const originalBytes = repository.branchFiles.get(branch)!.get("locales/fr.json")!;
     repository.branchHeads.set(branch, "reviewer-head");
@@ -8127,7 +8173,7 @@ describe("superseded locale pull requests", () => {
   it("retries replacement notices for protected PRs without ever auto-closing them", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "f".repeat(64),
+      sourceDigest: "f".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/19",
       createdAt: "2026-10-20T10:00:00.000Z",
       locale: { pullRequestSupersededReviewerCommits: true },
@@ -8164,7 +8210,7 @@ describe("superseded locale pull requests", () => {
   it("closes a tooling-owned superseded PR after posting the exact replacement notice", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "a".repeat(64),
+      sourceDigest: "a".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/19",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8203,7 +8249,7 @@ describe("superseded locale pull requests", () => {
   it("replaces the open PR of an earlier, still-ready batch once serialized source advances", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "e".repeat(64),
+      sourceDigest: "e".repeat(64),
       phase: "ready",
       pullRequestUrl: "https://github.com/example/app/pull/23",
       createdAt: "2026-10-20T10:00:00.000Z",
@@ -8223,7 +8269,7 @@ describe("superseded locale pull requests", () => {
   it("leaves a reviewer-owned superseded PR open and saves a one-time notice flag", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "b".repeat(64),
+      sourceDigest: "b".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/21",
       createdAt: "2026-10-20T10:00:00.000Z",
       headSha: "reviewer-commit",
@@ -8260,7 +8306,7 @@ describe("superseded locale pull requests", () => {
     async (state) => {
       const scenario = await makeSupersededPullRequestScenario();
       const old = await seedSupersededBatchFixture(scenario, {
-        key: state === "merged" ? "c".repeat(64) : "d".repeat(64),
+        sourceDigest: state === "merged" ? "c".repeat(64) : "d".repeat(64),
         pullRequestUrl:
           state === "merged"
             ? "https://github.com/example/app/pull/22"
@@ -8288,14 +8334,14 @@ describe("superseded locale pull requests", () => {
   it("does not touch retry or other non-superseded batches", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const completed = await seedSupersededBatchFixture(scenario, {
-      key: "e".repeat(64),
+      sourceDigest: "e".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/24",
       createdAt: "2026-10-20T09:00:00.000Z",
       phase: "completed",
       locale: { pullRequestFinalized: true },
     });
     const retry = await seedSupersededBatchFixture(scenario, {
-      key: "f".repeat(64),
+      sourceDigest: "f".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/25",
       createdAt: "2026-10-20T09:30:00.000Z",
       phase: "failed",
@@ -8306,7 +8352,7 @@ describe("superseded locale pull requests", () => {
       },
     });
     const delegated = await seedSupersededBatchFixture(scenario, {
-      key: "1".repeat(64),
+      sourceDigest: "1".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/26",
       createdAt: "2026-10-20T09:45:00.000Z",
       locale: { pullRequestReexportDelegated: true },
@@ -8338,7 +8384,7 @@ describe("superseded locale pull requests", () => {
   ] as const)("ignores a superseded batch with a different %s", async (_scope, override) => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "2".repeat(64),
+      sourceDigest: "2".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/27",
       createdAt: "2026-10-20T10:00:00.000Z",
       ...override,
@@ -8360,7 +8406,7 @@ describe("superseded locale pull requests", () => {
   it("keeps the new PR and locale phases when closing fails, then retries in the pre-pass", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "3".repeat(64),
+      sourceDigest: "3".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/28",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8402,12 +8448,12 @@ describe("superseded locale pull requests", () => {
   it("handles two superseded predecessors newest first", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const older = await seedSupersededBatchFixture(scenario, {
-      key: "4".repeat(64),
+      sourceDigest: "4".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/34",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
     const newer = await seedSupersededBatchFixture(scenario, {
-      key: "5".repeat(64),
+      sourceDigest: "5".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/35",
       createdAt: "2026-10-20T11:00:00.000Z",
     });
@@ -8432,7 +8478,7 @@ describe("superseded locale pull requests", () => {
     for (let index = 0; index < 6; index += 1) {
       predecessors.push(
         await seedSupersededBatchFixture(scenario, {
-          key: String(index + 4).repeat(64),
+          sourceDigest: String(index + 4).repeat(64),
           pullRequestUrl: "https://github.com/example/app/pull/" + String(30 + index),
           createdAt: "2026-10-20T" + String(6 + index).padStart(2, "0") + ":00:00.000Z",
         }),
@@ -8459,7 +8505,7 @@ describe("superseded locale pull requests", () => {
   it("recovers after close succeeds but the finalized state write fails without reposting", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "9".repeat(64),
+      sourceDigest: "9".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/39",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8550,7 +8596,7 @@ describe("superseded locale pull requests with different translations", () => {
     scenario: Awaited<ReturnType<typeof makeSupersededPullRequestScenario>>,
   ) {
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "d".repeat(64),
+      sourceDigest: "d".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/51",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8640,7 +8686,7 @@ describe("superseded locale pull requests with different translations", () => {
     const predecessors = [];
     for (let index = 0; index < 6; index += 1) {
       const record = await seedSupersededBatchFixture(scenario, {
-        key: String(index + 4).repeat(64),
+        sourceDigest: String(index + 4).repeat(64),
         pullRequestUrl: "https://github.com/example/app/pull/" + String(30 + index),
         createdAt: "2026-10-20T" + String(6 + index).padStart(2, "0") + ":00:00.000Z",
       });
