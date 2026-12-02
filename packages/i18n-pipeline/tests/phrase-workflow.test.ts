@@ -7191,19 +7191,38 @@ describe("PhraseWorkflow submission", () => {
     },
   );
 
+  it("rejects an unexpected Phrase targetLang without persisting the job", async () => {
+    const { phrase, state, workflow, input } = makeJapaneseWorkflowScenario();
+    phrase.jobParts.push({ uid: "job-de", targetLang: "de", workflowLevel: 1 });
+
+    await expect(workflow.submit(input)).rejects.toThrow('unexpected targetLang: "de"');
+    const [stored] = await state.listBatches();
+    expect(stored?.record).toMatchObject({ phase: "unknown", jobs: [] });
+    expect(stored?.record.importAsyncRequestId).toBeUndefined();
+    expect(phrase.asyncRequestIds).toEqual([]);
+    expect(await workflow.reconcile()).toEqual([]);
+  });
+
   it("fails safely when Phrase omits a requested target locale job", async () => {
-    const { phrase, workflow, input } = makeJapaneseWorkflowScenario();
+    const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
     phrase.jobParts = [{ uid: "job-ja", targetLang: "ja", workflowLevel: 1 }];
-    phrase.jobStatus = "NEW";
     await workflow.submit(input);
 
-    const results = await workflow.reconcile();
-
-    expect(results.find(({ phraseLocale }) => phraseLocale === "fr")).toMatchObject({
-      phase: "failed",
-      reason: expect.stringContaining("no job part for this target locale"),
+    const results = await workflow.reconcile({
+      config: input.config,
+      repository: input.repository,
     });
-    expect(phrase.targetDownloadCalls).toBe(0);
+
+    expect(results).toEqual([
+      expect.objectContaining({
+        phraseLocale: "fr",
+        phase: "failed",
+        reason: expect.stringContaining("no job part for this target locale"),
+      }),
+      expect.objectContaining({ phraseLocale: "ja", phase: "pr-created" }),
+    ]);
+    expect(phrase.targetDownloadJobUids).toEqual(["job-ja"]);
+    expect(repository.pullRequests.map(({ path }) => path)).toEqual(["locales/ja.json"]);
   });
 
   it("fails safely when Phrase returns multiple job parts at the final workflow step", async () => {
