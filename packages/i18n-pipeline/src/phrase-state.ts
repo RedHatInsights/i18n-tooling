@@ -1,4 +1,5 @@
 import { suggestFeoLocale } from "./feo-locale.js";
+import { batchIdentity, batchKey, MAX_SUBMISSION_ATTEMPTS } from "./phrase-batch-identity.js";
 import type { PhraseJobPart } from "./phrase-client.js";
 import { validatePhraseWorkflowConfig, validateRepoPath } from "./phrase-config.js";
 import type {
@@ -353,37 +354,60 @@ function decodeV1(record: Record<string, unknown>, key: string, origin: string):
   const locales = object(record.locales, "locales");
   const config = decodeConfig(record.config, "config");
   for (const [field, check] of Object.entries(fields)) check(record[field], field);
-  const knownLocales = new Map(
-    config.targetLocales.map(({ phraseLocale, repositoryLocale }) => [
-      phraseLocale,
-      repositoryLocale,
-    ]),
-  );
+  const batch = record as unknown as PhraseBatchRecord;
+  const knownLocales = new Set(config.targetLocales.map(({ phraseLocale }) => phraseLocale));
   array(record.jobs, "jobs", (value, path) => {
     if (!knownLocales.has(job(value, path).targetLang)) {
       throw new PhraseStateRecordError(`${path}.targetLang`, "is not in config.targetLocales");
     }
   });
-  const checkLocale = localeShape(record.repository as string, origin);
+  const checkLocale = localeShape(batch.repository, origin);
+  let allowedPullRequestBatchKeys: Set<string> | undefined;
   for (const [locale, value] of Object.entries(locales)) {
-    const repositoryLocale = knownLocales.get(locale);
-    if (repositoryLocale === undefined)
+    if (!knownLocales.has(locale))
       throw new PhraseStateRecordError("locales", "contains an entry not in config.targetLocales");
     const { pullRequestBranch, pullRequestBatchKey } = checkLocale(value, "locales entry");
+    if (pullRequestBatchKey !== undefined) {
+      if (!allowedPullRequestBatchKeys) {
+        const identity = batchIdentity(batch, batch.sourceDigest);
+        // A PR can survive multiple retries. Never hash more attempts than submit can create.
+        const attempts = Math.min((batch.attempt ?? 0) + 1, MAX_SUBMISSION_ATTEMPTS);
+        allowedPullRequestBatchKeys = new Set(
+          Array.from({ length: attempts }, (_, attempt) => batchKey(identity, attempt)),
+        );
+      }
+      if (!allowedPullRequestBatchKeys.has(pullRequestBatchKey)) {
+        throw new PhraseStateRecordError(
+          "locales entry.pullRequestBatchKey",
+          "does not belong to this submission's attempts",
+        );
+      }
+    }
     if (pullRequestBranch !== undefined) {
       const prefix = localeBranchPrefix(pullRequestBatchKey ?? key);
-      const suffix = pullRequestBranch.slice(prefix.length);
-      const matchesLocale =
-        suffix.toLowerCase() === localeBranchSlug(repositoryLocale).toLowerCase() ||
-        (config.frontendTemplate &&
-          canonicalFeoLocale(suffix) === canonicalFeoLocale(repositoryLocale));
-      if (!pullRequestBranch.startsWith(prefix) || !matchesLocale) {
+      if (!pullRequestBranch.startsWith(prefix)) {
         throw new PhraseStateRecordError(
           "locales entry.pullRequestBranch",
-          "does not match the locale and owning batch",
+          "does not match the owning batch",
+        );
+      }
+      const suffix = pullRequestBranch.slice(prefix.length);
+      // A rename can leave an old suffix, but that suffix cannot belong to another target.
+      if (
+        config.targetLocales.some(
+          ({ phraseLocale, repositoryLocale }) =>
+            phraseLocale !== locale &&
+            (suffix.toLowerCase() === localeBranchSlug(repositoryLocale).toLowerCase() ||
+              (config.frontendTemplate &&
+                canonicalFeoLocale(suffix) === canonicalFeoLocale(repositoryLocale))),
+        )
+      ) {
+        throw new PhraseStateRecordError(
+          "locales entry.pullRequestBranch",
+          "matches another configured target locale",
         );
       }
     }
   }
-  return record as unknown as PhraseBatchRecord;
+  return batch;
 }
