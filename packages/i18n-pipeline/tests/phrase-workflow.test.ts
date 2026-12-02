@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { CatalogAdapterRegistry } from "../src/index.js";
 import { GitHubPhraseRepository } from "../src/github-phrase-repository.js";
 import { PhraseApiError, PhraseAuthError, type PhraseJobListPart } from "../src/phrase-client.js";
+import { batchIdentity, batchKey } from "../src/phrase-batch-identity.js";
 import {
   PhraseBatchStateConflictError,
   PhraseRepositoryError,
@@ -2601,6 +2602,80 @@ describe("PhraseWorkflow submission", () => {
     expect(repeated.key).toBe(retried.key);
     expect(phrase.createJobCalls).toBe(2);
   });
+
+  it.each([undefined, false, true])(
+    "recomputes persisted keys across chained retries and config adoption (project settings: %s)",
+    async (useProjectFileImportSettings) => {
+      const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...input.config,
+        sourceCatalog: {
+          ...input.config.sourceCatalog,
+          importSettingsUid: useProjectFileImportSettings ? undefined : "formatjs-settings",
+          useProjectFileImportSettings,
+        },
+      };
+      // Mirror the GitHub store's JSON round trip before deriving the key from saved fields.
+      const expectPersistedKey = async (batch: PhraseBatchRecord, attempt: number) => {
+        const record: PhraseBatchRecord = JSON.parse(
+          JSON.stringify((await state.readBatch(batch.key))!.record),
+        );
+        expect(record.attempt ?? 0).toBe(attempt);
+        expect(batchKey(batchIdentity(record, record.sourceDigest), record.attempt ?? 0)).toBe(
+          batch.key,
+        );
+        return record;
+      };
+
+      phrase.jobStatuses.set("job-ja", "CANCELLED");
+      const first = await workflow.submit(input);
+      await expectPersistedKey(first, 0);
+      expect(await workflow.reconcile()).toEqual([
+        expect.objectContaining({ phraseLocale: "fr", phase: "pr-created" }),
+        expect.objectContaining({ phraseLocale: "ja", phase: "failed" }),
+      ]);
+      const frBranch = (await state.readBatch(first.key))!.record.locales.fr!.pullRequestBranch;
+
+      phrase.expectedTargetLangs = ["ja"];
+      phrase.jobParts = [{ uid: "job-ja-retry", targetLang: "ja", workflowLevel: 1 }];
+      phrase.jobStatuses.set("job-ja-retry", "CANCELLED");
+      const retry = await workflow.submit({ ...input, retryFailed: true });
+      expect(await expectPersistedKey(retry, 1)).toMatchObject({
+        retryParentBatchKey: first.key,
+        locales: { fr: { pullRequestBatchKey: first.key, pullRequestBranch: frBranch } },
+      });
+      expect(await workflow.reconcile()).toContainEqual(
+        expect.objectContaining({ batchKey: retry.key, phraseLocale: "ja", phase: "failed" }),
+      );
+
+      phrase.jobParts = [{ uid: "job-ja-retry-again", targetLang: "ja", workflowLevel: 1 }];
+      const chainedRetry = await workflow.submit({ ...input, retryFailed: true });
+      expect(await expectPersistedKey(chainedRetry, 2)).toMatchObject({
+        retryParentBatchKey: retry.key,
+        locales: { fr: { pullRequestBatchKey: first.key, pullRequestBranch: frBranch } },
+      });
+      expect(await workflow.reconcile()).toContainEqual(
+        expect.objectContaining({
+          batchKey: chainedRetry.key,
+          phraseLocale: "ja",
+          phase: "pr-created",
+        }),
+      );
+
+      const changedConfig = {
+        ...input.config,
+        targetLocales: input.config.targetLocales.map((locale) =>
+          locale.phraseLocale === "ja" ? { ...locale, outputPath: "translations/ja.json" } : locale,
+        ),
+      };
+      const resumed = await workflow.submit({ ...input, config: changedConfig, retryFailed: true });
+      expect(resumed.key).toBe(chainedRetry.key);
+      expect((await expectPersistedKey(resumed, 2)).config).toEqual(
+        JSON.parse(JSON.stringify(changedConfig)),
+      );
+      expect(phrase.createJobCalls).toBe(3);
+    },
+  );
 
   it("re-exports a carried PR while the retry batch import is pending", async () => {
     const state = new MemoryStateStore();
@@ -5258,6 +5333,91 @@ describe("PhraseWorkflow submission", () => {
     },
   );
 
+  it("quarantines a forged PR owner key from another submission before mutations", async () => {
+    const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+    input.config = {
+      ...config,
+      targetLocales: [
+        { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
+      ],
+    };
+    phrase.expectedTargetLangs = ["de"];
+    phrase.jobParts = [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }];
+    const victim = await workflow.submit(input);
+    await workflow.reconcile();
+    const victimBranch = repository.pullRequests[0]!.branch;
+    const victimHead = repository.branchHeads.get(victimBranch)!;
+
+    // The recorded PR is live in this repository, even if its batch is not in this state store.
+    const state = new MemoryStateStore();
+    const otherWorkflow = new PhraseWorkflow({
+      phrase,
+      state,
+      repository,
+      catalogAdapters: new CatalogAdapterRegistry(),
+    });
+    const other = await otherWorkflow.submit({ ...input, baseRef: "another-base" });
+    state.records.get(other.key)!.record.locales.de = {
+      phase: "pr-created",
+      pullRequestUrl: "https://github.com/example/app/pull/42",
+      pullRequestBatchKey: victim.key,
+      pullRequestBranch: victimBranch,
+      toolingCommitSha: victimHead,
+    };
+    phrase.targetBytes = new TextEncoder().encode('{"greeting":"Hallo {name}"}');
+    const before = await state.readBatch(other.key);
+    const writes = state.writes;
+    const prReads = repository.pullRequestStateCalls;
+    const downloads = phrase.targetDownloadCalls;
+
+    expect(
+      await otherWorkflow.reconcile({ config: input.config, repository: input.repository }),
+    ).toEqual([
+      {
+        batchKey: other.key,
+        phase: "failed",
+        reason: expect.stringContaining("pullRequestBatchKey"),
+      },
+    ]);
+    expect(await state.readBatch(other.key)).toEqual(before);
+    expect(state.writes).toBe(writes);
+    expect(repository.pullRequestStateCalls).toBe(prReads);
+    expect(repository.branchHeads.get(victimBranch)).toBe(victimHead);
+    expect(phrase.targetDownloadCalls).toBe(downloads);
+  });
+
+  it("updates an existing non-FEO PR after renaming zh-Hans to zh-CN", async () => {
+    const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+    const target = {
+      phraseLocale: "zh_cn",
+      repositoryLocale: "zh-Hans",
+      outputPath: "locales/zh.json",
+    };
+    input.config = { ...config, targetLocales: [target] };
+    phrase.expectedTargetLangs = ["zh_cn"];
+    phrase.jobParts = [{ uid: "job-zh", targetLang: "zh_cn", workflowLevel: 1 }];
+    const batch = await workflow.submit(input);
+    expect(await workflow.reconcile()).toEqual([
+      expect.objectContaining({ phraseLocale: "zh_cn", phase: "pr-created" }),
+    ]);
+    const branch = repository.pullRequests[0]!.branch;
+    expect(branch).toMatch(/-zh-Hans$/);
+    const previousLocale = (await state.readBatch(batch.key))!.record.locales.zh_cn!;
+
+    const renamed = { ...input.config, targetLocales: [{ ...target, repositoryLocale: "zh-CN" }] };
+    expect((await workflow.submit({ ...input, config: renamed })).key).toBe(batch.key);
+    phrase.targetBytes = new TextEncoder().encode('{"greeting":"你好 {name}"}');
+    expect(await workflow.reconcile({ config: renamed, repository: input.repository })).toEqual([
+      expect.objectContaining({ batchKey: batch.key, phraseLocale: "zh_cn", phase: "pr-created" }),
+    ]);
+    expect(repository.pullRequests).toHaveLength(1);
+    expect(repository.commitCount(branch)).toBe(2);
+    expect((await state.readBatch(batch.key))!.record.locales.zh_cn).toMatchObject({
+      pullRequestUrl: previousLocale.pullRequestUrl,
+      pullRequestBranch: branch,
+    });
+  });
+
   it.each([false, true])(
     "quarantines swapped fr/de PRs before mutations (binding: %s)",
     async (bindConfig) => {
@@ -5815,6 +5975,8 @@ describe("PhraseWorkflow submission", () => {
     });
     expect((await workflow.reconcile(pins))[0]).toMatchObject({ phase: "pr-created" });
     const stored = state.records.get(submitted.key)!;
+    // Exercise the pin check for a legacy PR with no explicit owner key to validate.
+    delete stored.record.locales.fr!.pullRequestBatchKey;
     const branch = stored.record.locales.fr?.pullRequestBranch;
     expect(branch).toBeDefined();
     const headBefore = repository.branchHeads.get(branch!);
@@ -7730,7 +7892,6 @@ function makeSupersededBatchFixture(
       phase: "pr-created",
       pullRequestUrl: options.pullRequestUrl,
       pullRequestBranch: "i18n/phrase-" + options.key.slice(0, 16) + "-fr",
-      pullRequestBatchKey: options.key,
       toolingCommitSha,
       toolingCommitShas: [toolingCommitSha],
       ...options.locale,

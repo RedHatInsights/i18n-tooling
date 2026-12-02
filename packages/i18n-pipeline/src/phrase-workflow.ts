@@ -1,4 +1,10 @@
 import { createHash } from "node:crypto";
+import {
+  batchIdentity,
+  batchKey,
+  MAX_SUBMISSION_ATTEMPTS,
+  stableJson,
+} from "./phrase-batch-identity.js";
 import { checkCatalogs } from "./catalog-check.js";
 import { describeArgumentMismatch, lintTargetCatalog } from "./icu-lint.js";
 import { parseCatalogDocument, serializeCatalogDocument } from "./catalog-document.js";
@@ -510,7 +516,6 @@ export class PhraseReviewerOwnedBranchError extends PhraseRepositoryError {
 export const REVIEWER_COMMITS_PAUSE_REASON =
   "automation paused because of reviewer commits; merge or close the PR to resume normal handling";
 
-const MAX_SUBMISSION_ATTEMPTS = 10;
 const RECONCILABLE_PHASES: ReadonlySet<PhraseBatchPhase> = new Set(["importing", "ready"]);
 const PHRASE_JOB_VISIBILITY_GRACE_MS = 15 * 60 * 1000;
 const PHRASE_JOB_CREATION_CLOCK_SKEW_MS = 2 * 60 * 1000;
@@ -781,22 +786,6 @@ function argumentMismatchProblem(mismatch: { source: string[]; target: string[] 
     );
   }
   return problems.join(" ");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (isRecord(value)) {
-    return `{${Object.keys(value)
-      .filter((key) => value[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 const TOOLING_COMMIT_SHA_HISTORY_LIMIT = 20;
@@ -1095,36 +1084,6 @@ function firstPhraseJobVisibilityFailure(
   return [...failures.values()].find(
     (error): error is PhraseJobVisibilityError => error instanceof PhraseJobVisibilityError,
   );
-}
-
-/**
- * Identity of one Phrase submission. The source commit is deliberately excluded so that
- * unrelated commits (or re-dispatches) with unchanged source bytes never create a second
- * Phrase job; repository-side mapping (output paths, adapters, completion policy) is also
- * excluded because it does not change what Phrase translates.
- */
-function batchIdentity(input: PhraseSubmitInput, sourceDigest: string): Record<string, unknown> {
-  const { sourceCatalog } = input.config;
-  return {
-    repository: input.repository,
-    baseRef: input.baseRef,
-    sourceDigest,
-    projectUid: input.config.projectUid,
-    region: input.config.region,
-    sourceCatalog: {
-      path: sourceCatalog.path,
-      filename: sourceCatalog.filename,
-      importSettingsUid: sourceCatalog.importSettingsUid,
-      useProjectFileImportSettings: sourceCatalog.useProjectFileImportSettings,
-    },
-    targetLangs: input.config.targetLocales.map((target) => target.phraseLocale).sort(),
-  };
-}
-
-function batchKey(identity: Record<string, unknown>, attempt: number): string {
-  return createHash("sha256")
-    .update(stableJson(attempt ? { ...identity, attempt } : identity))
-    .digest("hex");
 }
 
 function makeBatchRecord(

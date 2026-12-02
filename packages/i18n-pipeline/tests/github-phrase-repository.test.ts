@@ -154,17 +154,28 @@ describe("Phrase batch state decoder", () => {
     );
   });
 
-  it.each(["i18n/phrase-bbbbbbbbbbbbbbbb-fr", "i18n/phrase-aaaaaaaaaaaaaaaa-iw"])(
-    "rejects the wrong batch prefix or a non-FEO alias: %s",
-    (branch) => {
-      const record = batchRecord();
-      if (branch.endsWith("-iw")) record.config.targetLocales[0]!.repositoryLocale = "he";
-      record.locales.fr!.pullRequestBranch = branch;
-      expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
-        "locales entry.pullRequestBranch",
-      );
-    },
-  );
+  it("rejects the wrong batch prefix", () => {
+    const record = batchRecord();
+    record.locales.fr!.pullRequestBranch = "i18n/phrase-bbbbbbbbbbbbbbbb-fr";
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestBranch",
+    );
+  });
+
+  it("checks collisions with FEO aliases only for FEO configs", () => {
+    const record = batchRecord();
+    record.config.targetLocales.push({
+      phraseLocale: "he",
+      repositoryLocale: "he",
+      outputPath: "locales/he.json",
+    });
+    record.locales.fr!.pullRequestBranch = "i18n/phrase-aaaaaaaaaaaaaaaa-iw";
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
+    record.config.frontendTemplate = { path: "deploy/frontend.yaml" };
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestBranch: matches another configured target locale",
+    );
+  });
 
   it("accepts a case-insensitive non-FEO branch slug and a valid surrogate pair", () => {
     const record = batchRecord();
