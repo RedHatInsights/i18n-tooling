@@ -10,6 +10,7 @@ import {
   type PhraseWorkflowDependencies,
   type PhraseSubmitInput,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
 const sourceBytes = new TextEncoder().encode(
   '{"greeting":{"defaultMessage":"Hello {name}","description":"Greeting"}}',
@@ -160,13 +161,19 @@ class FakePhrase implements PhraseClient {
   }
 }
 
+interface FakePullRequest {
+  branch: string;
+  state: "open" | "closed";
+  merged: boolean;
+  headRef?: string;
+  headRepository?: string;
+}
+
 class FakeGitHub {
   readonly baseCommit = "f".repeat(40);
   readonly refUpdates: { branch: string; sha: string }[] = [];
-  readonly pullRequests = new Map<
-    number,
-    { branch: string; state: "open" | "closed"; merged: boolean }
-  >();
+  readonly mutations: string[] = [];
+  readonly pullRequests = new Map<number, FakePullRequest>();
   readonly issueComments = new Map<number, { body: string; user: { type: "Bot" } }[]>();
   private readonly refs = new Map<string, string>();
   private readonly filesByCommit = new Map<string, Map<string, Uint8Array>>();
@@ -188,6 +195,7 @@ class FakeGitHub {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const method = (init?.method ?? "GET").toUpperCase();
     const path = url.pathname;
+    if (method !== "GET") this.mutations.push(`${method} ${path}`);
     const root = "/repos/example/app";
 
     if (path.startsWith(`${root}/git/ref/heads/`) && method === "GET") {
@@ -299,10 +307,7 @@ class FakeGitHub {
     if (pullRequest) pullRequest.state = "closed";
   }
 
-  private pullRequestResponse(
-    number: number,
-    pullRequest: { branch: string; state: "open" | "closed"; merged: boolean },
-  ) {
+  private pullRequestResponse(number: number, pullRequest: FakePullRequest) {
     const headSha = this.refs.get(pullRequest.branch);
     return {
       number,
@@ -310,7 +315,13 @@ class FakeGitHub {
       state: pullRequest.state,
       merged_at: pullRequest.merged ? "2026-10-15T00:00:00Z" : null,
       html_url: `https://github.com/example/app/pull/${number}`,
-      head: headSha ? { sha: headSha, ref: pullRequest.branch } : undefined,
+      head: headSha
+        ? {
+            sha: headSha,
+            ref: pullRequest.headRef ?? pullRequest.branch,
+            repo: { full_name: pullRequest.headRepository ?? "example/app" },
+          }
+        : undefined,
     };
   }
 }
@@ -355,7 +366,7 @@ async function createHarness() {
   const input: PhraseSubmitInput = {
     repository: "example/app",
     baseRef: "phrase-pilot",
-    sourceCommit: "abc123",
+    sourceCommit: "a".repeat(40),
     sourceBytes,
     config,
   };
@@ -379,6 +390,67 @@ async function createHarness() {
 
   return { state, phrase, github, workflow, input, batchKey: batchKey!, branch: branch! };
 }
+
+describe("recorded Phrase pull request identity", () => {
+  it.each([
+    ["another same-repo branch", { headRef: "feature/unrelated" }],
+    ["a fork with the expected branch name", { headRepository: "someone/app" }],
+  ])(
+    "does not update a recorded PR from %s even when the head SHA matches",
+    async (_, overrides) => {
+      const { github, phrase, workflow, batchKey } = await createHarness();
+      Object.assign(github.pullRequests.get(42)!, overrides);
+      phrase.targetBytes = updatedTargetBytes;
+      github.mutations.length = 0;
+
+      const results = await workflow.reconcile();
+
+      expect(results).toContainEqual(
+        expect.objectContaining({
+          batchKey,
+          phraseLocale: "fr",
+          phase: "retrying",
+          reason: expect.stringContaining("head does not match"),
+        }),
+      );
+      expect(github.mutations).toEqual([]);
+    },
+  );
+
+  it("does not comment on or close an unrelated same-repo PR during supersession", async () => {
+    const { github, state, workflow, batchKey } = await createHarness();
+    const old = withDerivedKey({
+      ...(await state.readBatch(batchKey))!.record,
+      sourceDigest: "b".repeat(64),
+      phase: "superseded" as const,
+      sourceCommit: "b".repeat(40),
+      createdAt: "2025-10-01T00:00:00Z",
+    });
+    const locale = old.locales.fr!;
+    locale.pullRequestUrl = "https://github.com/example/app/pull/43";
+    locale.pullRequestBatchKey = old.key;
+    locale.pullRequestBranch = `i18n/phrase-${old.key.slice(0, 16)}-fr`;
+    await state.createBatch(old);
+    github.pullRequests.set(43, { ...github.pullRequests.get(42)!, headRef: "feature/unrelated" });
+    github.mutations.length = 0;
+
+    const results = await workflow.reconcile();
+
+    expect(results).toContainEqual(
+      expect.objectContaining({
+        batchKey,
+        phraseLocale: "fr",
+        reason: expect.stringContaining("head does not match"),
+      }),
+    );
+    expect(github.mutations.filter((call) => /\/(?:issues|pulls)\/43(?:\/|$)/.test(call))).toEqual(
+      [],
+    );
+    expect((await state.readBatch(old.key))?.record.locales.fr?.pullRequestFinalized).not.toBe(
+      true,
+    );
+  });
+});
 
 describe("PhraseWorkflow owned-SHA revision races", () => {
   it("aborts a parent write after a retry batch takes ownership, then lets the retry update the branch", async () => {

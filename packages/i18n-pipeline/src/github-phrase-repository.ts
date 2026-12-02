@@ -1,4 +1,16 @@
-import { PhraseBatchStateConflictError, PhraseRepositoryError } from "./phrase-workflow.js";
+import {
+  assertGitRef,
+  decodePhraseBatchRecord,
+  FULL_GIT_COMMIT_SHA,
+  GITHUB_PULL_REQUEST_ORIGIN,
+  phrasePullRequestNumber,
+  PhraseStateRecordError,
+} from "./phrase-state.js";
+import {
+  assertPhrasePullRequestHead,
+  PhraseBatchStateConflictError,
+  PhraseRepositoryError,
+} from "./phrase-workflow.js";
 import type {
   PhraseBatchRecord,
   PhraseBatchStateStore,
@@ -119,25 +131,12 @@ function assertRepositoryPath(path: string): void {
   }
 }
 
-function assertGitRef(ref: string): void {
-  if (
-    !nonEmptyString(ref) ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref.includes("..") ||
-    ref.includes("\\") ||
-    [" ", "~", "^", ":", "?", "*", "["].some((character) => ref.includes(character)) ||
-    ref.includes("@{")
-  ) {
-    throw new TypeError("Invalid Git ref name");
-  }
-}
-
 export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWorkflowRepository {
   private readonly fetcher: typeof globalThis.fetch;
   private readonly requestTimeoutMs: number;
   private readonly apiUrl: string;
   private readonly graphqlUrl: string;
+  readonly pullRequestOrigin: string;
   private readonly stateDirectory: string;
   private readonly repositoryPath: string;
   private readonly owner: string;
@@ -159,6 +158,9 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     this.stateDirectory = stateDirectory.replace(/\/+$/g, "");
     this.apiUrl = (options.apiUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.graphqlUrl = `${this.apiUrl.replace(/\/api\/v3$/, "/api")}/graphql`;
+    this.pullRequestOrigin = this.apiUrl.endsWith("/api/v3")
+      ? new URL(this.apiUrl).origin
+      : GITHUB_PULL_REQUEST_ORIGIN;
     this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
   }
@@ -241,12 +243,14 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     try {
       value = JSON.parse(new TextDecoder().decode(file.bytes)) as unknown;
     } catch {
-      throw new GitHubRepositoryError("Phrase state file is not valid JSON", 500);
+      throw Object.assign(new GitHubRepositoryError("Phrase state file is not valid JSON", 500), {
+        cause: new PhraseStateRecordError("record", "not valid JSON"),
+      });
     }
-    if (!isRecord(value) || value.schema !== 1 || value.key !== key) {
-      throw new GitHubRepositoryError("Phrase state file has an invalid schema or key", 500);
-    }
-    return { record: value as unknown as PhraseBatchRecord, revision: file.sha };
+    return {
+      record: decodePhraseBatchRecord(value, key, this.pullRequestOrigin),
+      revision: file.sha,
+    };
   }
 
   /**
@@ -424,22 +428,29 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     if (!isRecord(value) || typeof value.state !== "string") {
       throw new GitHubRepositoryError("GitHub returned an invalid pull request response", 500);
     }
-    const headSha =
-      isRecord(value.head) && nonEmptyString(value.head.sha) ? value.head.sha : undefined;
+    const head = isRecord(value.head) ? value.head : {};
+    const headRepo = isRecord(head.repo) ? head.repo : {};
+    const headIdentity = {
+      ...(nonEmptyString(head.ref) ? { headBranch: head.ref } : {}),
+      ...(nonEmptyString(headRepo.full_name) ? { headRepository: headRepo.full_name } : {}),
+    };
+    const headSha = nonEmptyString(head.sha) ? head.sha : undefined;
     if (value.merged_at) {
       return {
         state: "merged",
+        ...headIdentity,
         ...(headSha ? { headSha } : {}),
         ...(nonEmptyString(value.merge_commit_sha)
           ? { mergeCommitSha: value.merge_commit_sha }
           : {}),
       };
     }
-    if (value.state === "closed") return { state: "closed", ...(headSha ? { headSha } : {}) };
-    if (value.state !== "open" || !isRecord(value.head) || !nonEmptyString(value.head.sha)) {
+    if (value.state === "closed")
+      return { state: "closed", ...headIdentity, ...(headSha ? { headSha } : {}) };
+    if (value.state !== "open" || !headSha) {
       throw new GitHubRepositoryError("GitHub returned an invalid open pull request head", 500);
     }
-    return { state: "open", headSha: value.head.sha };
+    return { state: "open", headSha, ...headIdentity };
   }
 
   async closePullRequest(pullRequestUrl: string): Promise<void> {
@@ -458,7 +469,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     }
     assertGitRef(input.baseRef);
     assertGitRef(input.branch);
-    if (!/^[0-9a-f]{40}$/.test(input.baseCommit)) {
+    if (!FULL_GIT_COMMIT_SHA.test(input.baseCommit)) {
       throw new TypeError("Phrase PR base commit must be a full commit SHA");
     }
     const existing = await this.findPullRequests(input.branch, input.baseRef);
@@ -636,6 +647,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
         ...(pullRequestState.state === "merged" ? { pullRequestMerged: true } : {}),
       };
     }
+    assertPhrasePullRequestHead(pullRequestState, input.branch, input.repository);
     if (pullRequestState.headSha !== input.headSha) {
       throw new GitHubRepositoryError(
         `Phrase locale branch ${input.branch} moved during re-export; retrying from its current head`,
@@ -675,7 +687,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
         ownedCommit,
         input.recordToolingCommitSha,
         input.recheckOwnedCommitEligibility,
-        () => this.pullRequestIsOpenAtHead(input.pullRequestUrl, headSha),
+        () => this.pullRequestIsOpenAtHead(input.pullRequestUrl, headSha, input.branch),
       );
       if ("finalized" in commitResult) {
         return {
@@ -874,9 +886,12 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
   private async pullRequestIsOpenAtHead(
     pullRequestUrl: string,
     expectedHeadSha: string,
+    expectedBranch?: string,
   ): Promise<PhrasePullRequestState> {
     const state = await this.getPullRequestState(pullRequestUrl);
     if (state.state !== "open") return state;
+    if (expectedBranch)
+      assertPhrasePullRequestHead(state, expectedBranch, `${this.owner}/${this.name}`);
     if (state.headSha !== expectedHeadSha) {
       throw new GitHubRepositoryError(
         "Phrase locale branch moved while applying the update; refusing to overwrite reviewer changes",
@@ -887,24 +902,14 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
   }
 
   private pullRequestNumber(pullRequestUrl: string): number {
-    let url: URL;
-    try {
-      url = new URL(pullRequestUrl);
-    } catch {
-      throw new TypeError("Phrase pull request URL is invalid");
-    }
-    const segments = url.pathname.split("/").filter(Boolean);
-    const [owner, repository, resource, number] = segments;
-    if (
-      owner?.toLowerCase() !== this.owner.toLowerCase() ||
-      repository?.toLowerCase() !== this.name.toLowerCase() ||
-      resource !== "pull" ||
-      !number ||
-      !/^\d+$/.test(number)
-    ) {
+    const number = phrasePullRequestNumber(
+      pullRequestUrl,
+      `${this.owner}/${this.name}`,
+      this.pullRequestOrigin,
+    );
+    if (number === undefined)
       throw new TypeError("Phrase pull request URL does not match the GitHub repository");
-    }
-    return Number(number);
+    return number;
   }
 
   private async changedFiles(
