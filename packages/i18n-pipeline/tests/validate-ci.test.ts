@@ -493,6 +493,7 @@ objects:
     await createPassProject(root, {
       files: ["src/**/*.{js,jsx,ts,tsx}"],
       ignores: ["src/**/*.test.*", "src/__mocks__/**"],
+      catalog: "locales/en.json",
     });
     await writeProjectFile(
       root,
@@ -502,14 +503,25 @@ objects:
     await writeProjectFile(
       root,
       "src/__mocks__/react-intl.js",
-      'formatMessage({ id: "also-missing", defaultMessage: "Another readable sentence." });\n',
+      'formatMessage({ id: "mock-missing", defaultMessage: "Another readable sentence.", description: "Mock message" });\n',
+    );
+    await writeProjectFile(
+      root,
+      "src/App.tsx",
+      'formatMessage({ id: "control-missing", defaultMessage: "A production message.", description: "Control message" });\n',
     );
 
     const result = await runValidateCi(root, ["--mode", "error"]);
 
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toEqual([
+      expect.stringMatching(
+        /^src\/App\.tsx:1:\d+ error i18n\/no-missing-default-catalog-entry Message ID "control-missing" is missing from the default catalog\./,
+      ),
+    ]);
     await expectResults(result, {
-      status: "pass",
-      errors: 0,
+      status: "findings",
+      errors: 1,
       warnings: 0,
       mode: "error",
       config: "config",
