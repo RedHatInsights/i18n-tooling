@@ -480,6 +480,35 @@ describe("repository i18n contracts", () => {
     expect(workflow).toContain("Cache Bun dependencies");
   });
 
+  it("uses the consumer's base checkout only for configured pull request validation", async () => {
+    const workflow = await readFile(
+      join(repositoryRoot, ".github/workflows/i18n-validate.yml"),
+      "utf8",
+    );
+    const steps: WorkflowStep[] = parse(workflow).jobs.validate.steps;
+    const checkout = steps.find((step) => step.name === "Check out consumer pull request base");
+    const validation = steps.find((step) => step.name === "Run consumer validation with Node.js");
+
+    expect(checkout).toMatchObject({
+      if: "inputs.validation-config != '' && github.event_name == 'pull_request'",
+      uses: steps[0]!.uses,
+      with: {
+        ref: "${{ github.event.pull_request.base.sha }}",
+        path: "i18n-tooling-source/i18n-base",
+        "persist-credentials": false,
+      },
+    });
+    expect(checkout?.with?.repository).toBeUndefined();
+    expect(steps.indexOf(checkout!)).toBeLessThan(steps.indexOf(validation!));
+    expect(validation?.run).toContain('if [ "$GITHUB_EVENT_NAME" = pull_request ]; then');
+    expect(validation?.run).toContain('mktemp -d "$RUNNER_TEMP/i18n-validation.');
+    expect(validation?.run).toContain('mv i18n-tooling-source/i18n-base "$base_dir/"');
+    expect(validation?.run).toContain('set -- --base-root "$base_dir/i18n-base"');
+    expect(validation?.run).toContain(
+      'i18n-pipeline validate-ci --mode error --config "$VALIDATION_CONFIG" "$@"',
+    );
+  });
+
   it("splits typecheck, tests, and builds across Node 22 and 24", async () => {
     const workflow = await readFile(join(repositoryRoot, ".github/workflows/ci.yml"), "utf8");
 
