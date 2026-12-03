@@ -115,6 +115,11 @@ export interface SourceLintConfig {
   catalog?: string;
 }
 
+export interface CatalogValidationOptions {
+  /** Base checkout used to detect removals from TMS-delivered targets. */
+  baseRoot?: string;
+}
+
 export interface CatalogValidationResult {
   problems: string[];
   /** Lint findings that do not fail validation; see {@link lintSourceCatalog}. */
@@ -490,6 +495,43 @@ async function loadCatalogFile(
   }
 }
 
+async function loadTargetWithBase(
+  projectRoot: string,
+  targetReference: PlannedTarget,
+  registry: Pick<CatalogAdapterRegistry, "get">,
+  baseRoot: string | undefined,
+  problems: string[],
+): Promise<{ baseTarget?: Catalog; target?: LoadedCatalog }> {
+  const { path, tmsDelivered } = targetReference;
+  const targetBaseRoot = tmsDelivered ? baseRoot : undefined;
+  const targetMissing = tmsDelivered && !(await fileExists(resolve(projectRoot, path)));
+  if (targetMissing && !targetBaseRoot) return {};
+
+  const adapter = registry.get(targetReference.adapter);
+  const context = contextFor(targetReference.locale, "target", targetReference.options);
+  let baseTarget: Catalog | undefined;
+  if (targetBaseRoot) {
+    try {
+      const base = await loadCatalogFile(
+        targetBaseRoot,
+        resolve(targetBaseRoot, path),
+        "Base target catalog",
+        adapter,
+        context,
+      );
+      baseTarget = base.catalog;
+    } catch (error) {
+      if (!hasCauseCode(error, "ENOENT") && !hasCauseCode(error, "ENOTDIR")) {
+        problems.push(errorMessage(error));
+      }
+    }
+  }
+  const target = targetMissing
+    ? undefined
+    : await loadCatalogFile(projectRoot, path, "Target catalog", adapter, context);
+  return { baseTarget, target };
+}
+
 async function loadJsonFile(projectRoot: string, path: string, label: string): Promise<unknown> {
   const content = await readProjectFile(projectRoot, path, label);
   try {
@@ -565,6 +607,22 @@ function runGenerator(
   });
 }
 
+/** Returns sorted IDs delivered at base, still in the source, and missing from the target. */
+export function removedDeliveredIds(
+  base: Catalog,
+  source: Catalog,
+  target: Catalog | undefined,
+): Set<string> {
+  return new Set(
+    Object.keys(base.messages)
+      .filter(
+        (id) =>
+          Object.hasOwn(source.messages, id) && (!target || !Object.hasOwn(target.messages, id)),
+      )
+      .sort(),
+  );
+}
+
 interface CatalogComparison {
   problems: string[];
   /** Set when a TMS-delivered target has IDs on one side only. */
@@ -575,13 +633,15 @@ interface CatalogComparison {
  * Compares a target with its source. Every target must match the source's arguments for each
  * message both define. A TMS-delivered target may lag behind the source by whole messages: new
  * source IDs wait for translation and retired target IDs disappear on the next delivery, so
- * neither blocks a source change. An explicit target must also have exactly the source's IDs.
+ * neither blocks a source change. Removals detected against the base are errors, not lag.
+ * An explicit target must also have exactly the source's IDs.
  */
 function compareCatalogs(
   source: Catalog,
   target: Catalog,
   sourcePath: string,
   targetReference: PlannedTarget,
+  removedIds?: ReadonlySet<string>,
 ): CatalogComparison {
   const result = checkCatalogs(source, target);
   const prefix = `Catalog check ${sourcePath} -> ${targetReference.path}: `;
@@ -601,8 +661,11 @@ function compareCatalogs(
           : ""),
     );
   }
+  const untranslated = removedIds
+    ? result.missingIds.filter((id) => !removedIds.has(id))
+    : result.missingIds;
   const lag = [
-    ...(result.missingIds.length ? [`untranslated: ${result.missingIds.join(", ")}`] : []),
+    ...(untranslated.length ? [`untranslated: ${untranslated.join(", ")}`] : []),
     ...(result.extraIds.length ? [`retired: ${result.extraIds.join(", ")}`] : []),
   ];
   if (!tmsDelivered || !lag.length) return { problems };
@@ -1024,6 +1087,7 @@ export async function validateCatalogProject(
   projectRoot: string,
   config: CatalogValidationConfig,
   registry: Pick<CatalogAdapterRegistry, "get">,
+  { baseRoot }: CatalogValidationOptions = {},
 ): Promise<CatalogValidationResult> {
   const problems: string[] = [];
   const warnings: string[] = [];
@@ -1119,33 +1183,43 @@ export async function validateCatalogProject(
     }
 
     for (const targetReference of check.targets) {
-      if (
-        targetReference.tmsDelivered &&
-        !(await fileExists(resolve(projectRoot, targetReference.path)))
-      ) {
-        pendingTargetCount += 1;
-        pending.push(`TMS target "${targetReference.path}" is not delivered yet; skipping.`);
-        continue;
-      }
+      const { path, tmsDelivered } = targetReference;
       try {
-        const targetAdapter = registry.get(targetReference.adapter);
-        const target = await loadCatalogFile(
+        const { baseTarget, target } = await loadTargetWithBase(
           projectRoot,
-          targetReference.path,
-          "Target catalog",
-          targetAdapter,
-          contextFor(targetReference.locale, "target", targetReference.options),
+          targetReference,
+          registry,
+          baseRoot,
+          problems,
         );
+        const removedIds =
+          baseTarget && removedDeliveredIds(baseTarget, source.catalog, target?.catalog);
+        if (removedIds?.size) {
+          problems.push(
+            `Catalog check ${check.source.path} -> ${path}: ` +
+              `delivered translation removed while its source remains: ${[...removedIds].join(", ")}`,
+          );
+        }
+
+        if (!target) {
+          if (!removedIds?.size) {
+            pendingTargetCount += 1;
+            pending.push(`TMS target "${path}" is not delivered yet; skipping.`);
+          }
+          continue;
+        }
         // Apps that import every locale file often commit `{}` placeholders before delivery.
         if (
-          targetReference.tmsDelivered &&
+          tmsDelivered &&
           Object.keys(target.catalog.messages).length === 0 &&
           Object.keys(source.catalog.messages).length > 0
         ) {
-          pendingTargetCount += 1;
-          pending.push(
-            `TMS target "${targetReference.path}" is an empty placeholder; counted as pending until translations are delivered.`,
-          );
+          if (!removedIds?.size) {
+            pendingTargetCount += 1;
+            pending.push(
+              `TMS target "${path}" is an empty placeholder; counted as pending until translations are delivered.`,
+            );
+          }
           continue;
         }
         targetCount += 1;
@@ -1154,6 +1228,7 @@ export async function validateCatalogProject(
           target.catalog,
           check.source.path,
           targetReference,
+          removedIds,
         );
         problems.push(...comparison.problems);
         if (comparison.pending) {
