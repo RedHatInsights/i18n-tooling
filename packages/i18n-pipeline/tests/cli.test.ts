@@ -848,6 +848,7 @@ objects:
     ).toBe(0);
     expect(output[2]).toContain("Usage: i18n-pipeline validate-ci [options]");
     expect(output[2]).toContain("--results-dir <dir>");
+    expect(output[2]).toContain("--base-root <dir>");
 
     const unknownErrors: string[] = [];
     expect(

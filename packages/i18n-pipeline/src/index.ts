@@ -45,6 +45,7 @@ export {
   type CatalogFileReference,
   type CatalogValidationCheck,
   type CatalogValidationConfig,
+  type CatalogValidationOptions,
   type CatalogValidationResult,
   type FeoTemplateValidation,
   type GeneratedCatalogCheck,
