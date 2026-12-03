@@ -72,6 +72,12 @@ interface ValidateCiArguments {
   timeoutSeconds?: string;
 }
 
+interface ValidateCiTask {
+  root: string;
+  configPath?: string;
+  baseRoot?: string;
+}
+
 interface WorkerMessage {
   type: "config" | "result";
   config?: ValidateCiConfigKind;
@@ -658,9 +664,7 @@ function forwardLines(buffer: string, chunk: string, output: (message: string) =
 }
 
 async function runWorker(
-  root: string,
-  configPath: string | undefined,
-  baseRoot: string | undefined,
+  task: ValidateCiTask,
   env: NodeJS.ProcessEnv,
   deadline: bigint,
   onConfig: (config: ValidateCiConfigKind) => void,
@@ -690,7 +694,7 @@ process.once("message", async ({ root, configPath, baseRoot }) => {
     process.execPath,
     ["--disable-warning=ESLintIgnoreWarning", "--input-type=module", "--eval", workerSource],
     {
-      cwd: root,
+      cwd: task.root,
       env,
       detached: true,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -742,9 +746,7 @@ process.once("message", async ({ root, configPath, baseRoot }) => {
   const timeout = deadlinePromise(deadline);
   const sendTask = new Promise<void>((resolvePromise, rejectPromise) => {
     child.once("spawn", () => {
-      child.send({ root, configPath, baseRoot }, (error) =>
-        error ? rejectPromise(error) : resolvePromise(),
-      );
+      child.send(task, (error) => (error ? rejectPromise(error) : resolvePromise()));
     });
     child.once("error", rejectPromise);
   });
@@ -876,17 +878,17 @@ export async function runValidateCiCommand(
     return 2;
   }
 
-  const root = resolve(options.cwd, parsed.root ?? ".");
-  const baseRoot =
-    parsed.baseRoot === undefined ? undefined : resolve(options.cwd, parsed.baseRoot);
+  const task: ValidateCiTask = {
+    root: resolve(options.cwd, parsed.root ?? "."),
+    configPath: parsed.config,
+    baseRoot: parsed.baseRoot === undefined ? undefined : resolve(options.cwd, parsed.baseRoot),
+  };
   const deadline = startedAt + timeoutSeconds * 1000n;
   let discoveredConfig: ValidateCiConfigKind = "none";
   let report: ValidateCiReport;
   try {
     const outcome = await runWorker(
-      root,
-      parsed.config,
-      baseRoot,
+      task,
       options.env,
       deadline,
       (config) => {
