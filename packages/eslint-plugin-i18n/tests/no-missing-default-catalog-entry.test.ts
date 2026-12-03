@@ -171,6 +171,16 @@ const invalid = [
     errors: [{ messageId: "missingEntry" }],
   },
   {
+    code: "const missing = { id: 'example.missing' }; const HELPERS = { error: missing }; intl.formatMessage(HELPERS[key]);",
+    options: [{ catalog }],
+    errors: [{ messageId: "missingEntry" }],
+  },
+  {
+    code: "function render(descriptor) { const HELPERS = { error: descriptor }; intl.formatMessage(HELPERS[key]); }",
+    options: [{ catalog }],
+    errors: [{ messageId: "uninspectableDescriptor" }],
+  },
+  {
     code: "const HELPERS = { error: getDescriptor() }; intl.formatMessage(HELPERS[getResult()]);",
     options: [{ catalog }],
     errors: [{ messageId: "missingId" }],
