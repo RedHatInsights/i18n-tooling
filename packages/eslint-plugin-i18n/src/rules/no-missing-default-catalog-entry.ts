@@ -174,7 +174,9 @@ const rule: Rule.RuleModule = {
 
       if (!isRoot) {
         const hasNestedDescriptors = node.properties.some(
-          (property) => property.type === "Property" && property.value.type === "ObjectExpression",
+          (property) =>
+            property.type === "Property" &&
+            unwrapTypeScriptAssertion(property.value).type === "ObjectExpression",
         );
         if (
           objectProperty(node, "id") ||
@@ -190,13 +192,16 @@ const rule: Rule.RuleModule = {
             !objectProperty(node, "defaultMessage") &&
             node.properties.length > 0 &&
             node.properties.every(
-              (property) => property.type === "Property" && isMessageReference(property.value),
+              (property) =>
+                property.type === "Property" &&
+                isMessageReference(unwrapTypeScriptAssertion(property.value)),
             )
           ) {
             for (const property of node.properties) {
               if (property.type === "Property") {
-                if (!checkMessageReference(property.value)) {
-                  reportUninspectableDescriptor(property.value);
+                const value = unwrapTypeScriptAssertion(property.value);
+                if (!checkMessageReference(value)) {
+                  reportUninspectableDescriptor(value);
                 }
               }
             }

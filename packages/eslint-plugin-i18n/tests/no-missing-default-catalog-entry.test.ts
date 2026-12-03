@@ -110,6 +110,19 @@ const valid = [
     options: [{ catalog }],
   },
   {
+    code: "const messages = { title: { id: 'example.title' } as const }; intl.formatMessage(messages.title);",
+    options: [{ catalog }],
+  },
+  {
+    code: "const messages = { title: ((<object>{ id: 'example.title' }) satisfies object)! }; intl.formatMessage(messages.title);",
+    filename: "messages.ts",
+    options: [{ catalog }],
+  },
+  {
+    code: "const title = { id: 'example.title' }; const HELPERS = { error: title! }; intl.formatMessage(HELPERS[key]);",
+    options: [{ catalog }],
+  },
+  {
     code: "const LABELS = { a: { id: 'example.title' }, b: { id: 'example.count' } } satisfies Record<string, object>; intl.formatMessage(flag ? LABELS.a : LABELS.b);",
     options: [{ catalog }],
   },
@@ -214,6 +227,11 @@ const invalid = [
   },
   {
     code: "const messages = { title: { id: 'example.missing' } }; intl.formatMessage(messages.title);",
+    options: [{ catalog }],
+    errors: [{ messageId: "missingEntry" }],
+  },
+  {
+    code: "const messages = { title: { id: 'example.missing' } as const }; intl.formatMessage(messages.title);",
     options: [{ catalog }],
     errors: [{ messageId: "missingEntry" }],
   },
