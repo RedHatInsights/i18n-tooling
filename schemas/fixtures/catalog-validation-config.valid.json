@@ -43,6 +43,7 @@
   ],
   "sourceLint": {
     "files": ["src/**/*.{js,jsx,ts,tsx}"],
+    "ignores": ["src/**/*.test.*", "src/__mocks__/**"],
     "catalog": "locales/en.json"
   }
 }

@@ -375,18 +375,21 @@ describe("catalog project validation", () => {
     ).toThrow(/must be a positive pattern/);
   });
 
-  it("rejects sourceLint paths outside the consumer root", () => {
-    expect(() =>
-      parseCatalogValidationConfig({
-        version: 1,
-        checks: [],
-        generated: [
-          { path: "locales/en.json", command: "node", args: ["generate.mjs", "{output}"] },
-        ],
-        sourceLint: { catalog: "../outside.json" },
-      }),
-    ).toThrow("must be a repository-relative path without parent traversal");
-  });
+  it.each([{ catalog: "../outside.json" }, { ignores: ["../outside/**/*.ts"] }])(
+    "rejects sourceLint paths outside the consumer root (%j)",
+    (sourceLint) => {
+      expect(() =>
+        parseCatalogValidationConfig({
+          version: 1,
+          checks: [],
+          generated: [
+            { path: "locales/en.json", command: "node", args: ["generate.mjs", "{output}"] },
+          ],
+          sourceLint,
+        }),
+      ).toThrow("must be a repository-relative path without parent traversal");
+    },
+  );
 
   it("checks different adapters and verifies generated text catalogs without a consumer validator", async () => {
     await createProject();

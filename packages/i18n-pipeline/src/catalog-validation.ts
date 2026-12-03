@@ -288,12 +288,14 @@ function parseSourceLintConfig(value: unknown): SourceLintConfig {
       throw new TypeError(`${label}.ignores must be an array`);
     }
     ignores = sourceLint.ignores.map((value, index) => {
-      const pattern = requiredString(value, `${label}.ignores[${index}]`);
+      const patternLabel = `${label}.ignores[${index}]`;
+      const pattern = requiredString(value, patternLabel);
       if (pattern.startsWith("!")) {
         throw new TypeError(
-          `${label}.ignores[${index}] must be a positive pattern; negations are not supported`,
+          `${patternLabel} must be a positive pattern; negations are not supported`,
         );
       }
+      validateRepoPath(pattern, patternLabel);
       return pattern;
     });
   }
