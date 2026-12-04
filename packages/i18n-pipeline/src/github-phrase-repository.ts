@@ -1,4 +1,8 @@
-import { PhraseBatchStateConflictError, PhraseRepositoryError } from "./phrase-workflow.js";
+import {
+  PhraseBatchStateConflictError,
+  PhraseRepositoryError,
+  PhraseReviewerOwnedBranchError,
+} from "./phrase-workflow.js";
 import type {
   PhraseBatchRecord,
   PhraseBatchStateStore,
@@ -508,10 +512,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
         )
       : null;
     if (branchHead && !ownedCommit) {
-      throw new GitHubRepositoryError(
-        `Phrase locale branch ${input.branch} is not tooling-owned; refusing to overwrite reviewer changes`,
-        409,
-      );
+      throw new PhraseReviewerOwnedBranchError(input.branch, open?.html_url);
     }
     let pullRequestCreated = false;
     // Discoveries can race PR creation. Establish draft state before publishing
@@ -655,10 +656,7 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
       input.expectedPendingToolingCommitSha,
     );
     if (!ownedCommit) {
-      throw new GitHubRepositoryError(
-        `Phrase locale branch ${input.branch} is not tooling-owned; refusing to overwrite reviewer changes`,
-        409,
-      );
+      throw new PhraseReviewerOwnedBranchError(input.branch, input.pullRequestUrl);
     }
 
     if (input.draft) await this.ensurePullRequestDraft(input.pullRequestUrl);
