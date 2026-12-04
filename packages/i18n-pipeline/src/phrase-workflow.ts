@@ -352,8 +352,16 @@ export interface PhraseReconcileResult {
   /**
    * `retrying` means a transient failure; the next reconcile run tries again.
    * `invalid-translation` means a locale PR was delivered with translation validation errors.
+   * `pr-paused` means reviewer commits prevent automation from updating an open locale PR.
    */
-  phase: "pending" | "retrying" | "failed" | "superseded" | "pr-created" | "invalid-translation";
+  phase:
+    | "pending"
+    | "retrying"
+    | "failed"
+    | "superseded"
+    | "pr-created"
+    | "invalid-translation"
+    | "pr-paused";
   repositoryLocale?: string;
   jobUid?: string;
   jobStatus?: string;
@@ -452,6 +460,23 @@ export class PhraseRepositoryError extends Error {
     this.name = "PhraseRepositoryError";
   }
 }
+
+/** The locale branch failed the ownership check, before any branch or PR updates. */
+export class PhraseReviewerOwnedBranchError extends PhraseRepositoryError {
+  constructor(
+    branch: string,
+    readonly pullRequestUrl?: string,
+  ) {
+    super(
+      `Phrase locale branch ${branch} is not tooling-owned; refusing to overwrite reviewer changes`,
+      409,
+    );
+    this.name = "PhraseReviewerOwnedBranchError";
+  }
+}
+
+export const REVIEWER_COMMITS_PAUSE_REASON =
+  "automation paused because of reviewer commits; merge or close the PR to resume normal handling";
 
 const MAX_SUBMISSION_ATTEMPTS = 10;
 const RECONCILABLE_PHASES: ReadonlySet<PhraseBatchPhase> = new Set(["importing", "ready"]);
@@ -3945,6 +3970,14 @@ export class PhraseWorkflow {
           error instanceof PhrasePinMismatchError
         ) {
           throw error;
+        }
+        if (error instanceof PhraseReviewerOwnedBranchError && error.pullRequestUrl) {
+          push({
+            phase: "pr-paused",
+            pullRequestUrl: error.pullRequestUrl,
+            reason: REVIEWER_COMMITS_PAUSE_REASON,
+          });
+          continue;
         }
         const permanent =
           error instanceof PhraseCatalogValidationError ||

@@ -3,6 +3,7 @@ import {
   codeSpan,
   NO_PHRASE_JOB_CREATED_VOID_REASON,
   normalizeTableCell,
+  REVIEWER_COMMITS_PAUSE_REASON,
 } from "./phrase-workflow.js";
 import type {
   PhraseReconcileResult,
@@ -23,6 +24,7 @@ const RESULT_CELLS: Record<PhraseReconcileResult["phase"], string> = {
   failed: "❌ failed",
   "invalid-translation": "⚠️ invalid translation",
   "pr-created": "✅ PR created",
+  "pr-paused": "⏸️ automation paused",
   superseded: "⏭️ superseded",
 };
 
@@ -54,6 +56,8 @@ export function formatTmsNextStep(result: PhraseReconcileResult): string {
       return "fix the translation in Phrase; the next sync updates the PR";
     case "pr-created":
       return "review the locale pull request";
+    case "pr-paused":
+      return result.reason ?? REVIEWER_COMMITS_PAUSE_REASON;
     case "superseded":
       return "newer source submitted";
   }
@@ -286,6 +290,8 @@ function formatReconcileAlert(results: readonly PhraseReconcileResult[]): string
     ];
   }
 
+  if (results.some((result) => result.phase === "pr-paused")) return [];
+
   return ["> [!TIP]", "> **✅ All locale PRs are up to date.**"];
 }
 
@@ -326,7 +332,11 @@ function formatReconcileRow(result: PhraseReconcileResult): string {
     ? result.pullRequestAssignees.map((login) => `@${login}`).join(", ")
     : "—";
   const findings = formatFindingsCell(result);
-  return `| ${escapeTableCell(locale)} | ${RESULT_CELLS[result.phase]} | ${phraseJob} | ${pullRequest} | ${escapeTableCell(assignees)} | ${findings} |`;
+  const status =
+    result.phase === "pr-paused"
+      ? `⏸️ ${escapeTableCell(formatTmsNextStep(result))}`
+      : RESULT_CELLS[result.phase];
+  return `| ${escapeTableCell(locale)} | ${status} | ${phraseJob} | ${pullRequest} | ${escapeTableCell(assignees)} | ${findings} |`;
 }
 
 function formatPhraseJobCell(result: PhraseReconcileResult): string {
@@ -353,7 +363,7 @@ function pullRequestNumber(value: string): string | undefined {
 }
 
 function formatFindingsCell(result: PhraseReconcileResult): string {
-  if (!result.pullRequestUrl) return "—";
+  if (!result.pullRequestUrl || result.phase === "pr-paused") return "—";
   const counts = [
     result.validationErrorCount ? `❌ ${result.validationErrorCount}` : "",
     result.validationWarningCount ? `⚠️ ${result.validationWarningCount}` : "",

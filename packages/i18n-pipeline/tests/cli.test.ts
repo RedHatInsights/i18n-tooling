@@ -49,6 +49,7 @@ async function prepareReconcileProject(): Promise<void> {
 async function runReconcileWithResults(
   results: PhraseReconcileResult[],
   githubActions?: string,
+  summaryPath?: string,
 ): Promise<{ exitCode: number; stdout: string[]; stderr: string[] }> {
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -61,6 +62,7 @@ async function runReconcileWithResults(
         GITHUB_TOKEN: "run-token",
         GITHUB_REPOSITORY: "example/app",
         ...(githubActions ? { GITHUB_ACTIONS: githubActions } : {}),
+        ...(summaryPath ? { GITHUB_STEP_SUMMARY: summaryPath } : {}),
       },
       stdout: (message) => stdout.push(message),
       stderr: (message) => stderr.push(message),
@@ -1995,6 +1997,34 @@ objects:
       { batchKey: "c".repeat(64), phase: "retrying", reason: "Phrase API unavailable" },
     ]);
     expect(withRetrying.exitCode).toBe(1);
+  });
+
+  it("reports paused locale PRs in Actions without failing reconcile", async () => {
+    await prepareReconcileProject();
+    const summaryPath = join(projectRoot!, "reconcile-summary.md");
+    const pullRequestUrl = "https://github.com/example/app/pull/19";
+    const reason =
+      "automation paused because of reviewer commits; merge or close the PR to resume normal handling";
+    const { exitCode, stdout, stderr } = await runReconcileWithResults(
+      [
+        {
+          batchKey: "a".repeat(64),
+          phraseLocale: "fr",
+          phase: "pr-paused",
+          pullRequestUrl,
+          reason,
+        },
+      ],
+      "true",
+      summaryPath,
+    );
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain(`aaaaaaaaaaaa fr: pr-paused — ${reason} — PR: ${pullRequestUrl}`);
+    expect(stderr).toEqual([]);
+    const summary = await readFile(summaryPath, "utf8");
+    expect(summary).toContain(`| fr | ⏸️ ${reason} | — | [#19](<${pullRequestUrl}>) | — | — |`);
+    expect(summary).not.toMatch(/up to date|retries? on the next run|failed/);
   });
 
   it("prints one escaped translation warning annotation per invalid locale in Actions", async () => {
