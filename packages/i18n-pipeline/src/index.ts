@@ -71,6 +71,7 @@ export {
   PhraseBatchStateConflictError,
   PhraseCatalogValidationError,
   PhraseRepositoryError,
+  PhraseReviewerOwnedBranchError,
   PhraseWorkflow,
   PhraseWorkflowError,
   type LocaleCompletionPolicy,

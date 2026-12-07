@@ -1593,7 +1593,7 @@ describe("GitHubPhraseRepository", () => {
     ).rejects.toMatchObject({ status: 404, permanent: false });
   });
 
-  it("treats a reviewer commit on top of a recorded commit as a retryable conflict", async () => {
+  it("refuses to update an open PR after a reviewer commit", async () => {
     const harness = openPullRequestHarness("reviewer-head");
 
     await expect(
@@ -1964,7 +1964,13 @@ describe("GitHubPhraseRepository", () => {
     },
   );
 
-  it("protects reviewer YAML across invalid and corrected FEO exports", async () => {
+  const reviewerYamlCases = [
+    "recorded PR",
+    "discovered PR",
+    "branch without PR",
+    "PR without branch",
+  ] as const;
+  it.each(reviewerYamlCases)("reports ownership conflicts: %s", async (scenario) => {
     const source = '{"searchEntries.roles.title":{"defaultMessage":"Roles"}}';
     const template =
       "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      searchEntries:\n        - id: roles\n          title: Roles\n";
@@ -1976,6 +1982,8 @@ describe("GitHubPhraseRepository", () => {
     );
     const harness = openPullRequestHarness("reviewer-head", {
       currentContent: '{"searchEntries.roles.title":"Rôles"}',
+      discovery: scenario === "branch without PR" ? "unsupported" : "open",
+      branchInitiallyAbsent: scenario === "PR without branch",
       compare: () => ({ status: "ahead", commits: [], files: [] }),
       additionalContentAtRef: (ref) => (ref === "tooling-head" ? template : reviewerYaml),
     });
@@ -1986,13 +1994,17 @@ describe("GitHubPhraseRepository", () => {
     record.config.frontendTemplate = { path: "frontend.yaml" };
     record.config.targetAdapter = "icu-json";
     record.jobs = [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "COMPLETED" }];
+    const pullRequestUrl = "https://github.com/example/app/pull/7";
     record.locales.fr = {
-      phase: "pr-created",
-      pullRequestUrl: "https://github.com/example/app/pull/7",
+      ...(scenario === "recorded PR"
+        ? { phase: "pr-created", pullRequestUrl, validationErrors: ["Prior validation error"] }
+        : { phase: "pending" }),
       pullRequestBranch: pullRequest.branch,
       toolingCommitSha: "tooling-head",
       toolingCommitShas: ["tooling-head"],
     };
+    const expectedRecord = structuredClone(record);
+    if (scenario !== "recorded PR") expectedRecord.locales.fr!.phase = "exporting";
     let revision = 1;
     const repository = new GitHubPhraseRepository({
       repository: "example/app",
@@ -2007,9 +2019,6 @@ describe("GitHubPhraseRepository", () => {
             encoding: "base64",
             content: Buffer.from(source).toString("base64"),
           });
-        }
-        if (url.includes("/issues/7/comments")) {
-          return response(init?.method === "POST" ? {} : []);
         }
         if (url.endsWith("/git/ref/heads/phrase-pilot")) {
           return response({ object: { sha: baseCommitSha } });
@@ -2038,7 +2047,7 @@ describe("GitHubPhraseRepository", () => {
         return harness.fetch(input, init);
       },
     });
-    let target = '{"searchEntries.roles.title":"Rôles {missing}"}';
+    let target: string;
     const workflow = new PhraseWorkflow({
       repository,
       state: repository,
@@ -2055,23 +2064,33 @@ describe("GitHubPhraseRepository", () => {
       catalogAdapters: new CatalogAdapterRegistry(),
     });
 
-    const [invalid] = await workflow.reconcile();
-    expect(invalid).toMatchObject({
-      phase: "retrying",
-      reason: expect.stringContaining("refusing to overwrite reviewer changes"),
-    });
-    expect(harness.branchHead).toBe("reviewer-head");
-    expect(record.locales.fr?.toolingCommitShas).toEqual(["tooling-head"]);
+    const expected =
+      scenario === "recorded PR" || scenario === "discovered PR"
+        ? {
+            phase: "pr-paused",
+            reason: expect.stringMatching(/paused because of reviewer commits; merge or close/),
+            pullRequestUrl,
+          }
+        : {
+            phase: "retrying",
+            reason: expect.stringContaining(
+              scenario === "branch without PR"
+                ? "refusing to overwrite reviewer changes"
+                : "Open Phrase pull request has no locale branch head",
+            ),
+          };
+    for (const translation of ["Rôles {missing}", "Rôles corrigés"]) {
+      target = JSON.stringify({ "searchEntries.roles.title": translation });
+      const previousRevision = revision;
+      const results = await workflow.reconcile();
+      expect(results).toMatchObject([{ phraseLocale: "fr", ...expected }]);
+      if (expected.phase === "retrying") expect(results[0]).not.toHaveProperty("pullRequestUrl");
+      expect(record).toEqual(expectedRecord);
+      expect(revision).toBe(previousRevision + (scenario === "recorded PR" ? 0 : 1));
+    }
 
-    target = '{"searchEntries.roles.title":"Rôles corrigés"}';
-    const [corrected] = await workflow.reconcile();
-    expect(corrected).toMatchObject({
-      phase: "retrying",
-      reason: expect.stringContaining("refusing to overwrite reviewer changes"),
-    });
     expect(harness.branchHead).toBe("reviewer-head");
-    expect(record.locales.fr?.toolingCommitShas).toEqual(["tooling-head"]);
-    expect(harness.calls.some(({ method }) => method !== "GET")).toBe(false);
+    expect(harness.calls.filter(({ method }) => method !== "GET")).toEqual([]);
     expect(await repository.readFile("frontend.yaml", "reviewer-head")).toEqual(
       new TextEncoder().encode(reviewerYaml),
     );
