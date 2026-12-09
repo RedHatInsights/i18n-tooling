@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
@@ -1282,6 +1282,148 @@ objects:
     expect(missing.exitCode).toBe(2);
     expect(missing.stderr[0]).toContain('Option "--mode" requires a value');
     expect(await stat(missing.resultsDir).catch(() => undefined)).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: "translations removed from a delivered target",
+      base: { zulu: "Fin.", greeting: "Bonjour {name}.", retired: "Ancien.", alpha: "Début." },
+      target: { greeting: "Bonjour {name}." },
+      removed: "alpha, zulu",
+      untranslated: "added",
+    },
+    {
+      name: "a deleted target",
+      base: { greeting: "Bonjour {name}.", retired: "Ancien." },
+      removed: "greeting",
+    },
+    {
+      name: "a target replaced by a placeholder",
+      base: { greeting: "Bonjour {name}.", retired: "Ancien." },
+      target: {},
+      removed: "greeting",
+    },
+    {
+      name: "a new source ID and a retired ID removed from both catalogs",
+      base: { greeting: "Bonjour {name}.", retired: "Ancien." },
+      target: { greeting: "Bonjour {name}." },
+      untranslated: "added, alpha, zulu",
+    },
+    {
+      name: "a locale with no base target",
+      target: { greeting: "Bonjour {name}." },
+      untranslated: "added, alpha, zulu",
+    },
+    {
+      name: "an undelivered target with an empty base",
+      base: {},
+      pending: 'TMS target "locales/fr.json" is not delivered yet; skipping.',
+    },
+    {
+      name: "an empty placeholder with only retired IDs at base",
+      base: { retired: "Ancien." },
+      target: {},
+      pending:
+        'TMS target "locales/fr.json" is an empty placeholder; counted as pending until translations are delivered.',
+    },
+  ])("checks base catalogs for $name", async ({ base, target, removed, untranslated, pending }) => {
+    const root = await createRoot();
+    const baseRoot = await createRoot();
+    await writeConfig(root, { version: 1, tmsConfig: "phrase-tms.json", checks: [] });
+    await writeConfig(
+      root,
+      {
+        preset: "hcc-ui",
+        locales: ["fr"],
+        sourceCatalog: { path: "locales/en.json", filename: "sample.ui.en.json" },
+        targetOutputPath: "locales/{locale}.json",
+      },
+      "phrase-tms.json",
+    );
+    await writeProjectFile(
+      root,
+      "locales/en.json",
+      JSON.stringify({
+        greeting: { defaultMessage: "Hello {name}." },
+        zulu: { defaultMessage: "End." },
+        added: { defaultMessage: "New." },
+        alpha: { defaultMessage: "Start." },
+      }),
+    );
+    if (base !== undefined)
+      await writeProjectFile(baseRoot, "locales/fr.json", JSON.stringify(base));
+    if (target !== undefined)
+      await writeProjectFile(root, "locales/fr.json", JSON.stringify(target));
+
+    const result = await runValidateCi(root, [
+      "--mode",
+      "error",
+      "--base-root",
+      relative(packageRoot, baseRoot),
+    ]);
+
+    expect(result.exitCode).toBe(removed ? 1 : 0);
+    expect(result.stderr).toEqual(
+      removed
+        ? [
+            `Catalog check locales/en.json -> locales/fr.json: delivered translation removed while its source remains: ${removed}`,
+          ]
+        : [],
+    );
+    const note = untranslated
+      ? `TMS target "locales/fr.json" is behind its source until the next delivery; untranslated: ${untranslated}.`
+      : pending;
+    expect(result.stdout.filter((line) => line.startsWith("pending: "))).toEqual(
+      note ? [`pending: ${note}`] : [],
+    );
+  });
+
+  it("reports a malformed base TMS target but does not read it for an explicit target", async () => {
+    const root = await createRoot();
+    const baseRoot = await createRoot();
+    await createPassProject(root);
+    await writeProjectFile(baseRoot, "locales/fr.json", "{");
+    const args = ["--mode", "error", "--base-root", baseRoot];
+
+    const explicit = await runValidateCi(root, args);
+    expect(explicit.exitCode).toBe(0);
+    expect(explicit.stderr).toEqual([]);
+
+    await writeConfig(root, { version: 1, tmsConfig: "phrase-tms.json", checks: [] });
+    await writeConfig(
+      root,
+      {
+        preset: "hcc-ui",
+        locales: ["fr"],
+        sourceCatalog: { path: "locales/en.json", filename: "sample.ui.en.json" },
+        targetOutputPath: "locales/{locale}.json",
+      },
+      "phrase-tms.json",
+    );
+    const delivered = await runValidateCi(root, args);
+    expect(delivered.exitCode).toBe(1);
+    expect(delivered.stderr).toHaveLength(1);
+    expect(delivered.stderr[0]).toContain(
+      `Base target catalog "${join(baseRoot, "locales/fr.json")}" is not valid JSON`,
+    );
+  });
+
+  it("requires --base-root to point to an existing directory", async () => {
+    const root = await createRoot();
+    await createPassProject(root);
+
+    for (const path of [join(root, "missing"), join(root, "package.json")]) {
+      const result = await runValidateCi(root, ["--mode", "error", "--base-root", path]);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr[0]).toContain(`--base-root "${path}" must be an existing directory`);
+      await expectResults(result, {
+        status: "tool-error",
+        errors: 0,
+        warnings: 0,
+        mode: "error",
+        config: "none",
+      });
+    }
   });
 
   it("works with HOME unset, nonexistent, or read-only", { timeout: 20_000 }, async () => {

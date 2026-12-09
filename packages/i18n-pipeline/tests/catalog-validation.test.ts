@@ -2,7 +2,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseCatalogValidationConfig } from "../src/index.js";
+import { removedDeliveredIds } from "../src/catalog-validation.js";
+import { parseCatalogValidationConfig, type Catalog } from "../src/index.js";
 import { runCli } from "../src/cli.js";
 
 let projectRoot: string | undefined;
@@ -317,6 +318,26 @@ afterEach(async () => {
     await rm(projectRoot, { recursive: true, force: true });
     projectRoot = undefined;
   }
+});
+
+describe("removedDeliveredIds", () => {
+  function catalog(locale: string, ...ids: string[]): Catalog {
+    return {
+      locale,
+      messages: Object.fromEntries(ids.map((id) => [id, { pattern: id, metadata: {} }])),
+    };
+  }
+
+  const base = catalog("fr", "zulu", "retired", "kept", "alpha");
+  const source = catalog("en", "alpha", "added", "kept", "zulu");
+
+  it.each([
+    { name: "partial", target: catalog("fr", "kept"), expected: ["alpha", "zulu"] },
+    { name: "empty", target: catalog("fr"), expected: ["alpha", "kept", "zulu"] },
+    { name: "missing", target: undefined, expected: ["alpha", "kept", "zulu"] },
+  ])("returns sorted removals for a $name target", ({ target, expected }) => {
+    expect([...removedDeliveredIds(base, source, target)]).toEqual(expected);
+  });
 });
 
 describe("catalog project validation", () => {

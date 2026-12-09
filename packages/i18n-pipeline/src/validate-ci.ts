@@ -16,6 +16,7 @@ export const VALIDATE_CI_HELP = `Usage: i18n-pipeline validate-ci [options]
 
 Options:
   --root <dir>             Consumer repository root (default: current directory)
+  --base-root <dir>        Base checkout for detecting removed TMS translations
   --config <path>          Validation config, relative to the root (default: discovery)
   --mode <warn|error>      Whether errors affect the exit code (default: warn)
   --results-dir <dir>      Write Tekton result files into this directory
@@ -64,10 +65,17 @@ export interface ValidateCiReport {
 
 interface ValidateCiArguments {
   root?: string;
+  baseRoot?: string;
   config?: string;
   mode: ValidateCiMode;
   resultsDir?: string;
   timeoutSeconds?: string;
+}
+
+interface ValidateCiTask {
+  root: string;
+  configPath?: string;
+  baseRoot?: string;
 }
 
 interface WorkerMessage {
@@ -150,6 +158,7 @@ function parseValidateCiArguments(args: string[], mode: ValidateCiMode): Validat
     args,
     options: {
       root: { type: "string" },
+      "base-root": { type: "string" },
       config: { type: "string" },
       mode: { type: "string" },
       "results-dir": { type: "string" },
@@ -158,8 +167,12 @@ function parseValidateCiArguments(args: string[], mode: ValidateCiMode): Validat
     strict: true,
     allowPositionals: false,
   });
+  if (values["base-root"] !== undefined && !values["base-root"].trim()) {
+    throw new TypeError("--base-root must not be empty");
+  }
   return {
     ...(values.root === undefined ? {} : { root: values.root }),
+    ...(values["base-root"] === undefined ? {} : { baseRoot: values["base-root"] }),
     ...(values.config === undefined ? {} : { config: values.config }),
     mode,
     ...(values["results-dir"] === undefined ? {} : { resultsDir: values["results-dir"] }),
@@ -495,11 +508,21 @@ export async function executeValidateCi(
   root: string,
   onConfig?: (config: ValidateCiConfigKind) => void,
   configPath?: string,
+  baseRoot?: string,
 ): Promise<ValidateCiReport> {
   let configKind: ValidateCiConfigKind = "none";
   try {
     if (!(await stat(root)).isDirectory()) {
       throw new TypeError(`Consumer root "${root}" is not a directory`);
+    }
+    if (baseRoot !== undefined) {
+      const directory = await stat(baseRoot).catch((error: unknown) => {
+        if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return undefined;
+        throw error;
+      });
+      if (!directory?.isDirectory()) {
+        throw new TypeError(`--base-root "${baseRoot}" must be an existing directory`);
+      }
     }
     const configPaths = configPath
       ? [resolve(root, configPath)]
@@ -538,7 +561,12 @@ export async function executeValidateCi(
         warnings.push(...lint.warnings);
       }
       const registry = await createCatalogAdapterRegistry(root);
-      const result = await validateCatalogProject(root, config, registry);
+      const result = await validateCatalogProject(
+        root,
+        config,
+        registry,
+        baseRoot === undefined ? undefined : { baseRoot },
+      );
       errors.push(...result.problems);
       warnings.push(...result.warnings);
       return reportForFindings(configKind, errors, warnings, result.pending);
@@ -636,8 +664,7 @@ function forwardLines(buffer: string, chunk: string, output: (message: string) =
 }
 
 async function runWorker(
-  root: string,
-  configPath: string | undefined,
+  task: ValidateCiTask,
   env: NodeJS.ProcessEnv,
   deadline: bigint,
   onConfig: (config: ValidateCiConfigKind) => void,
@@ -651,12 +678,12 @@ import { executeValidateCi } from ${JSON.stringify(moduleUrl)};
 process.once("disconnect", () => {
   try { process.kill(-process.pid, "SIGKILL"); } catch {}
 });
-process.once("message", async ({ root, configPath }) => {
+process.once("message", async ({ root, configPath, baseRoot }) => {
   let report;
   try {
     report = await executeValidateCi(root, (config) => {
       if (process.send) process.send({ type: "config", config });
-    }, configPath);
+    }, configPath, baseRoot);
   } catch (error) {
     report = { status: "tool-error", config: "none", errors: [], warnings: [], toolError: String(error) };
   }
@@ -667,7 +694,7 @@ process.once("message", async ({ root, configPath }) => {
     process.execPath,
     ["--disable-warning=ESLintIgnoreWarning", "--input-type=module", "--eval", workerSource],
     {
-      cwd: root,
+      cwd: task.root,
       env,
       detached: true,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -719,9 +746,7 @@ process.once("message", async ({ root, configPath }) => {
   const timeout = deadlinePromise(deadline);
   const sendTask = new Promise<void>((resolvePromise, rejectPromise) => {
     child.once("spawn", () => {
-      child.send({ root, configPath }, (error) =>
-        error ? rejectPromise(error) : resolvePromise(),
-      );
+      child.send(task, (error) => (error ? rejectPromise(error) : resolvePromise()));
     });
     child.once("error", rejectPromise);
   });
@@ -853,14 +878,17 @@ export async function runValidateCiCommand(
     return 2;
   }
 
-  const root = resolve(options.cwd, parsed.root ?? ".");
+  const task: ValidateCiTask = {
+    root: resolve(options.cwd, parsed.root ?? "."),
+    configPath: parsed.config,
+    baseRoot: parsed.baseRoot === undefined ? undefined : resolve(options.cwd, parsed.baseRoot),
+  };
   const deadline = startedAt + timeoutSeconds * 1000n;
   let discoveredConfig: ValidateCiConfigKind = "none";
   let report: ValidateCiReport;
   try {
     const outcome = await runWorker(
-      root,
-      parsed.config,
+      task,
       options.env,
       deadline,
       (config) => {
