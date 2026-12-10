@@ -361,18 +361,56 @@ describe("catalog project validation", () => {
     );
   });
 
-  it("rejects sourceLint paths outside the consumer root", () => {
+  it("parses sourceLint.ignores and rejects negated patterns", () => {
+    const accepts = parseCatalogValidationConfig({
+      version: 1,
+      checks: [
+        {
+          source: { path: "locales/en.json", adapter: "formatjs-json", locale: "en" },
+          targets: [],
+        },
+      ],
+      generated: [],
+      sourceLint: {
+        files: ["src/**/*.{ts,tsx}"],
+        ignores: ["src/**/*.stories.*", "src/__mocks__/**"],
+      },
+    });
+    expect(accepts.sourceLint).toEqual({
+      files: ["src/**/*.{ts,tsx}"],
+      ignores: ["src/**/*.stories.*", "src/__mocks__/**"],
+    });
+
     expect(() =>
       parseCatalogValidationConfig({
         version: 1,
-        checks: [],
-        generated: [
-          { path: "locales/en.json", command: "node", args: ["generate.mjs", "{output}"] },
+        checks: [
+          {
+            source: { path: "locales/en.json", adapter: "formatjs-json", locale: "en" },
+            targets: [],
+          },
         ],
-        sourceLint: { catalog: "../outside.json" },
+        generated: [],
+        sourceLint: { files: ["src/**/*.tsx"], ignores: ["!src/**/*.stories.*"] },
       }),
-    ).toThrow("must be a repository-relative path without parent traversal");
+    ).toThrow(/must be a positive pattern/);
   });
+
+  it.each([{ catalog: "../outside.json" }, { ignores: ["../outside/**/*.ts"] }])(
+    "rejects sourceLint paths outside the consumer root (%j)",
+    (sourceLint) => {
+      expect(() =>
+        parseCatalogValidationConfig({
+          version: 1,
+          checks: [],
+          generated: [
+            { path: "locales/en.json", command: "node", args: ["generate.mjs", "{output}"] },
+          ],
+          sourceLint,
+        }),
+      ).toThrow("must be a repository-relative path without parent traversal");
+    },
+  );
 
   it("checks different adapters and verifies generated text catalogs without a consumer validator", async () => {
     await createProject();

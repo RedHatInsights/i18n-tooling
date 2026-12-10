@@ -187,6 +187,14 @@
           },
           "description": "Repository-relative source globs; defaults to src/**/*.{js,jsx,ts,tsx}."
         },
+        "ignores": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path",
+            "not": { "type": "string", "pattern": "^!" }
+          },
+          "description": "Positive repository-relative globs applied as global source-lint ignores."
+        },
         "catalog": {
           "$ref": "#/$defs/path",
           "description": "Repository-relative default source catalog checked for missing message IDs."
@@ -236,7 +244,8 @@
     "path": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.\\.?(/|$)).+$",
+      "pattern": "\\S",
+      "not": { "pattern": "^(?:/|[A-Za-z]:|~/)|\\\\|//|/$|(?:^|/)\\.\\.?(?:/|$)" },
       "description": "Repository-relative path without parent traversal."
     },
     "catalog": {
