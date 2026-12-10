@@ -785,6 +785,21 @@ describe("serialized Phrase submissions", () => {
     expect(s.phrase.createJobCalls).toBe(2);
   });
 
+  it("defers newer source as in-progress after a partial cancellation until the other job completes", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    await s.workflow.submit(s.input);
+    s.phrase.jobStatuses.set("job-fr", "CANCELLED");
+    s.phrase.jobStatuses.set("job-ja", "NEW");
+    const sourceBytes = new TextEncoder().encode('{"greeting":{"defaultMessage":"New"}}');
+    s.repository.baseSourceBytes = sourceBytes;
+    const next = { ...s.input, sourceCommit: "next-source", sourceBytes };
+
+    expect((await s.workflow.submitWithOutcome(next)).deferred?.kind).toBe("in-progress");
+
+    s.phrase.jobStatuses.set("job-ja", "COMPLETED");
+    expect((await s.workflow.submitWithOutcome(next)).deferred?.kind).toBe("recovery-required");
+  });
+
   it.each(["ready", "cancelled"] as const)(
     "releases a %s reservation for newer source when all final jobs were cancelled",
     async (phase) => {
@@ -818,9 +833,15 @@ describe("serialized Phrase submissions", () => {
     },
   );
 
-  it.each(["COMPLETED", "NEW", "DELIVERED", "DECLINED", "REJECTED"])(
-    "requires explicit recovery when a cancellation is mixed with %s",
-    async (otherStatus) => {
+  it.each([
+    ["COMPLETED", "recovery-required"],
+    ["NEW", "in-progress"],
+    ["DELIVERED", "in-progress"],
+    ["DECLINED", "recovery-required"],
+    ["REJECTED", "recovery-required"],
+  ])(
+    "defers newer submissions when partial cancellation is mixed with %s (%s)",
+    async (otherStatus, kind) => {
       const s = makeJapaneseWorkflowScenario();
       const first = await s.workflow.submit(s.input);
       s.phrase.jobStatuses.set("job-fr", "CANCELLED");
@@ -833,10 +854,10 @@ describe("serialized Phrase submissions", () => {
         },
       };
       const next = await s.workflow.submitWithOutcome(input);
-      expect(next.deferred?.kind).toBe("recovery-required");
+      expect(next.deferred?.kind).toBe(kind);
       expect(next.batch.key).toBe(first.key);
       expect(s.phrase.createJobCalls).toBe(1);
-      if (otherStatus === "NEW" || otherStatus === "DELIVERED") {
+      if (kind === "in-progress") {
         const recovery = await s.workflow.submitWithOutcome({ ...input, retryFailed: true });
         expect(recovery.deferred?.kind).toBe("in-progress");
         expect(s.phrase.createJobCalls).toBe(1);

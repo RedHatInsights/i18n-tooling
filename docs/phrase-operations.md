@@ -47,7 +47,7 @@ While work is incomplete, submit reports **deferred**, names the source commit i
 | --- | --- | --- | --- |
 | in progress | A final-step job is not `COMPLETED` yet, or job creation is still being confirmed. | 0 | None; a later sync submits the latest source. |
 | lookup failed | Phrase status could not be read. | 1 | None if transient; a later sync checks again. A lookup failure never releases the reservation. |
-| recovery required | A final-step job failed, cancellation did not qualify for retirement, a stored job no longer verifies (for example, it was moved to the recycle bin), or a job-create outcome is unknown with saved jobs. | 1 | See [recovering a blocked scope](#recovering-a-blocked-scope). |
+| recovery required | A final-step job failed or was cancelled without qualifying for retirement, and no final-step jobs are still in progress. Can also indicate a stored job that no longer verifies (for example, it was moved to the recycle bin) or an unknown job-create outcome with saved jobs. | 1 | See [recovering a blocked scope](#recovering-a-blocked-scope). |
 
 The reservation is enforced in tooling, not hub queue state. It lives under `<state.directory>/submissions/<scope-digest>.json` and is written with a compare-and-swap after the new batch record exists and before any Phrase job is created, so it always names a readable batch. Of two concurrent submissions with different identities, the loser voids its own job-less record and reports deferred. Reservations never expire. A batch that failed before Phrase created any job does not block. Before a scope's first reservation, the newest legacy batch that is not `completed`, `superseded`, `cancelled` or job-less stands in for it.
 
@@ -79,7 +79,7 @@ Reconcile records an `importing` or `ready` batch as `cancelled` and skips it on
 
 If the latest source is unchanged and the batch is still `ready`, the first sync's submit reuses that batch. Reconcile retires it; the second sync's submit starts a fresh attempt for the same source. If reconcile already retired it, only one sync is needed.
 
-Partial cancellation, or cancellation after a locale PR was created, is not retirement. Reconcile still reports affected undelivered locales as failures and preserves existing PRs. Submit reports `recovery required` for a known partial cancellation unless you [explicitly recover the scope](#recovering-a-blocked-scope) with `--retry-failed`. That flag does not bypass jobs still in progress.
+Partial cancellation, or cancellation after a locale PR was created, is not retirement. Reconcile still reports affected undelivered locales as failures and preserves existing PRs. For a partial cancellation, submit reports `in progress` while other locales are still in progress. Once none is, submit reports `recovery required` unless you [explicitly recover the scope](#recovering-a-blocked-scope) with `--retry-failed`.
 
 ### Retrying a failed batch
 

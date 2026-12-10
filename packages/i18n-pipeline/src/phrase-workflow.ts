@@ -1766,12 +1766,7 @@ export class PhraseWorkflow {
       }
     }
     if (allFinalJobsCancelled(record, (locale) => readinessByLocale.get(locale))) return undefined;
-    // A known partial cancellation needs explicit recovery, but recovery still waits for siblings.
-    const partialCancellationNeedsRecovery =
-      !input.retryFailed &&
-      readinessByLocale.size === record.config.targetLocales.length &&
-      [...readinessByLocale.values()].some(({ phase }) => phase === "cancelled");
-    if (pending.length && !partialCancellationNeedsRecovery) {
+    if (pending.length) {
       return defer(
         "in-progress",
         `Final-step Phrase jobs of ${batch} are not complete for ${pending.join(", ")}`,
