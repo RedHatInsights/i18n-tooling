@@ -10,6 +10,7 @@ The reusable workflow builds the CLI from this source; consumers do not need an 
 | ------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------- |
 | `formatjs-json`           | FormatJS descriptors: `{ "id": { "defaultMessage": "...", "description": "..." } }` | Flat compiled messages: `{ "id": "..." }` |
 | `icu-json`                | Flat message-code-to-ICU-pattern JSON                                               | Flat message-code-to-ICU-pattern JSON     |
+| `java-properties`         | UTF-8 Java `.properties` of message-code-to-ICU-pattern (e.g. Quarkus Qute bundles) | UTF-8 Java `.properties`                  |
 | `openapi-problem-details` | OpenAPI 3 Problem Details schemas annotated with `x-i18n.message`                   | Source-only; convert to `icu-json`        |
 
 The FormatJS adapter retains string/object descriptions and other descriptor metadata. The JSON adapters validate ICU syntax with FormatJS's `@formatjs/icu-messageformat-parser`; the OpenAPI adapter also parses ICU arguments and checks them against the schema. Consumers should run native framework compilation and validation where applicable. ICU failure reports list each malformed message ID, its line and column within the pattern, and a readable parser diagnostic.

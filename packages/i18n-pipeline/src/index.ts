@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { parse as parseIcuMessage } from "@formatjs/icu-messageformat-parser";
 import { resolve as resolveModule } from "import-meta-resolve";
 import { CatalogFormatError } from "./catalog-format-error.js";
+import { parseJavaProperties, serializeJavaProperties } from "./java-properties.js";
 import { OpenApiProblemDetailsAdapter } from "./openapi-problem-details-adapter.js";
 export {
   checkCatalogs,
@@ -320,9 +321,66 @@ export class IcuJsonAdapter implements CatalogAdapter {
   }
 }
 
+export class JavaPropertiesAdapter implements CatalogAdapter {
+  readonly id = "java-properties";
+
+  parseDocument(content: string): unknown {
+    return parseJavaProperties(content);
+  }
+
+  serializeDocument(document: unknown): string {
+    if (!isRecord(document)) {
+      throw new CatalogFormatError("java-properties document must be an object of key -> string");
+    }
+    const entries = Object.create(null) as Record<string, string>;
+    for (const [key, value] of Object.entries(document)) {
+      if (typeof value !== "string") {
+        throw new CatalogFormatError(`java-properties entry "${key}" must be a string`);
+      }
+      entries[key] = value;
+    }
+    return serializeJavaProperties(entries);
+  }
+
+  read(document: unknown, context: AdapterContext): Catalog {
+    if (!isRecord(document)) {
+      throw new CatalogFormatError("java-properties catalog must be an object of key -> string");
+    }
+
+    const messages = Object.create(null) as Record<string, CatalogMessage>;
+    const icuProblems: string[] = [];
+    for (const [messageId, pattern] of Object.entries(document)) {
+      if (!messageId) {
+        throw new CatalogFormatError("java-properties message IDs must be non-empty strings");
+      }
+      if (typeof pattern !== "string") {
+        throw new CatalogFormatError(
+          `java-properties entry "${messageId}" must be a message string`,
+        );
+      }
+      const icuProblem = icuSyntaxProblem(pattern, messageId, this.id);
+      if (icuProblem) icuProblems.push(icuProblem);
+      messages[messageId] = { pattern, metadata: {} };
+    }
+
+    throwIcuSyntaxProblems(icuProblems);
+    return { locale: context.locale, messages };
+  }
+
+  write(catalog: Catalog): unknown {
+    return Object.fromEntries(
+      Object.entries(catalog.messages).map(([id, message]) => {
+        assertValidIcuPattern(message.pattern, id, this.id);
+        return [id, message.pattern];
+      }),
+    );
+  }
+}
+
 const builtInCatalogAdapters: readonly CatalogAdapter[] = [
   new FormatJsJsonAdapter(),
   new IcuJsonAdapter(),
+  new JavaPropertiesAdapter(),
   new OpenApiProblemDetailsAdapter(),
 ];
 
