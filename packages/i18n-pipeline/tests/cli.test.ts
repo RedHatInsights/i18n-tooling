@@ -1385,68 +1385,82 @@ objects:
     ["in-progress", 0],
     ["recovery-required", 1],
     ["lookup-failed", 1],
-  ] as const)("reports a %s deferral in output, summary and exit code", async (kind, expected) => {
-    await prepareReconcileProject();
-    const summaryPath = join(projectRoot!, "step-summary.md");
-    await writeFile(summaryPath, "", "utf8");
-    const batch = {
-      schema: 1,
-      key: "b".repeat(64),
-      phase: "ready",
-      repository: "example/app",
-      baseRef: "main",
-      sourceCommit: "1111111aaaa",
-      sourceDigest: "c".repeat(64),
-      createdAt: "2026-11-09T10:00:00.000Z",
-      config: {
-        projectUid: "project-uid",
-        region: "us",
-        sourceCatalog: { path: "locales/en.json", filename: "en.json", adapter: "formatjs-json" },
-        targetAdapter: "formatjs-json",
-        targetLocales: [
-          { phraseLocale: "fr", repositoryLocale: "fr", outputPath: "locales/fr.json" },
-        ],
-        completionPolicy: { default: "per-locale" },
-      },
-      jobs: [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "NEW" }],
-      warningCount: 0,
-      locales: { fr: { phase: "pending" } },
-    } as unknown as PhraseBatchRecord;
-    const submit = vi.spyOn(PhraseWorkflow.prototype, "submitWithOutcome").mockResolvedValue({
-      batch,
-      createdThisRun: false,
-      deferred: {
-        kind,
-        reason: "Final-step Phrase jobs of batch bbbbbbbbbbbb are not complete for fr",
-        sourceCommit: "abc1234ffff",
-        blockingJobs: batch.jobs,
-      },
-    });
-    const stdout: string[] = [];
-    try {
-      const exitCode = await runCli(["tms", "submit", "--config", "phrase.json"], {
-        cwd: projectRoot!,
-        env: {
-          PHRASE_PLATFORM_API_TOKEN: "platform-token",
-          GITHUB_TOKEN: "run-token",
-          GITHUB_REPOSITORY: "example/app",
-          GITHUB_REF: "refs/heads/main",
-          GITHUB_SHA: "abc1234ffff",
-          GITHUB_STEP_SUMMARY: summaryPath,
+    ["cancelled", 0],
+  ] as const)(
+    "reports a %s submit outcome in output, summary and exit code",
+    async (kind, expected) => {
+      await prepareReconcileProject();
+      const summaryPath = join(projectRoot!, "step-summary.md");
+      await writeFile(summaryPath, "", "utf8");
+      const batch = {
+        schema: 1,
+        key: "b".repeat(64),
+        phase: kind === "cancelled" ? "cancelled" : "ready",
+        repository: "example/app",
+        baseRef: "main",
+        sourceCommit: "1111111aaaa",
+        sourceDigest: "c".repeat(64),
+        createdAt: "2026-11-09T10:00:00.000Z",
+        config: {
+          projectUid: "project-uid",
+          region: "us",
+          sourceCatalog: { path: "locales/en.json", filename: "en.json", adapter: "formatjs-json" },
+          targetAdapter: "formatjs-json",
+          targetLocales: [
+            { phraseLocale: "fr", repositoryLocale: "fr", outputPath: "locales/fr.json" },
+          ],
+          completionPolicy: { default: "per-locale" },
         },
-        stdout: (message) => stdout.push(message),
-        stderr: () => undefined,
+        jobs: [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "NEW" }],
+        warningCount: 0,
+        locales: { fr: { phase: kind === "cancelled" ? "failed" : "pending" } },
+      } as unknown as PhraseBatchRecord;
+      const submit = vi.spyOn(PhraseWorkflow.prototype, "submitWithOutcome").mockResolvedValue({
+        batch,
+        createdThisRun: false,
+        ...(kind === "cancelled"
+          ? {}
+          : {
+              deferred: {
+                kind,
+                reason: "Final-step Phrase jobs of batch bbbbbbbbbbbb are not complete for fr",
+                sourceCommit: "abc1234ffff",
+                blockingJobs: batch.jobs,
+              },
+            }),
       });
-      expect(exitCode).toBe(expected);
-    } finally {
-      submit.mockRestore();
-    }
-    expect(stdout.join("\n")).toContain("Phrase submission of abc1234 deferred");
-    const summary = await readFile(summaryPath, "utf8");
-    expect(summary).toContain("⏸️ Submission deferred");
-    expect(summary).toContain("| ⏸️ deferred |");
-    expect(summary).toContain("https://us.cloud.memsource.com/web/job/job-fr/translate");
-  });
+      const stdout: string[] = [];
+      try {
+        const exitCode = await runCli(["tms", "submit", "--config", "phrase.json"], {
+          cwd: projectRoot!,
+          env: {
+            PHRASE_PLATFORM_API_TOKEN: "platform-token",
+            GITHUB_TOKEN: "run-token",
+            GITHUB_REPOSITORY: "example/app",
+            GITHUB_REF: "refs/heads/main",
+            GITHUB_SHA: "abc1234ffff",
+            GITHUB_STEP_SUMMARY: summaryPath,
+          },
+          stdout: (message) => stdout.push(message),
+          stderr: () => undefined,
+        });
+        expect(exitCode).toBe(expected);
+      } finally {
+        submit.mockRestore();
+      }
+      const summary = await readFile(summaryPath, "utf8");
+      if (kind === "cancelled") {
+        expect(stdout.join("\n")).toContain("fr: cancelled — Retired:");
+        expect(summary).toContain("| ⏹️ cancelled |");
+        expect(summary).not.toContain("failed");
+        return;
+      }
+      expect(stdout.join("\n")).toContain("Phrase submission of abc1234 deferred");
+      expect(summary).toContain("⏸️ Submission deferred");
+      expect(summary).toContain("| ⏸️ deferred |");
+      expect(summary).toContain("https://us.cloud.memsource.com/web/job/job-fr/translate");
+    },
+  );
 
   it("appends one failure block when submit cannot resolve its source input", async () => {
     projectRoot = await mkdtemp(join(tmpdir(), "i18n-cli-tms-submit-missing-source-"));
@@ -1969,6 +1983,116 @@ objects:
     expect(locale.pullRequestAssigneesPending).toBeUndefined();
     expect(output.join("\n")).toContain("Could not assign locale PR for fr");
     expect(output.join("\n")).toContain("403");
+  });
+
+  it("exits 0 and emits an Actions notice when reconcile retires an all-cancelled batch", async () => {
+    await prepareReconcileProject();
+    const source = await readFile(join(projectRoot!, "locales/en.json"));
+    const key = "a".repeat(64);
+    const job = { uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "CANCELLED" };
+    let record = {
+      schema: 1,
+      key,
+      phase: "ready",
+      repository: "example/app",
+      baseRef: "main",
+      sourceCommit: "abc123",
+      sourceDigest: createHash("sha256").update(source).digest("hex"),
+      createdAt: "2026-11-09T10:00:00.000Z",
+      config: {
+        projectUid: "project-uid",
+        region: "us",
+        sourceCatalog: {
+          path: "locales/en.json",
+          filename: "en.json",
+          adapter: "formatjs-json",
+          locale: "en",
+        },
+        targetLocales: [
+          { phraseLocale: "fr", repositoryLocale: "fr", outputPath: "locales/fr.json" },
+        ],
+        completionPolicy: { default: "per-locale" },
+      },
+      jobs: [job],
+      locales: { fr: { phase: "pending" } },
+      warningCount: 0,
+    };
+    const file = (contents: Buffer) =>
+      Response.json({
+        type: "file",
+        sha: "file-sha",
+        encoding: "base64",
+        content: contents.toString("base64"),
+      });
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const { pathname } = new URL(input instanceof Request ? input.url : String(input));
+      if (pathname.includes("/git/ref/heads/")) return Response.json({ object: { sha: "abc123" } });
+      if (pathname.endsWith("/batches"))
+        return Response.json([{ type: "file", name: `${key}.json` }]);
+      if (pathname.endsWith(`/${key}.json`)) {
+        if (init?.method === "PUT") {
+          const { content } = JSON.parse(String(init.body)) as { content: string };
+          record = JSON.parse(Buffer.from(content, "base64").toString("utf8")) as typeof record;
+          return Response.json({ content: { sha: "file-sha" } });
+        }
+        return file(Buffer.from(JSON.stringify(record)));
+      }
+      if (pathname.endsWith("/contents/locales/en.json")) return file(source);
+      if (pathname.endsWith("/idm/oauth/token"))
+        return Response.json({ access_token: "phrase-access-token" });
+      if (pathname.endsWith("/jobs/job-fr")) return Response.json(job);
+      throw new Error(`Unexpected request: ${pathname}`);
+    };
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const exitCode = await runCli(["tms", "reconcile", "--config", "phrase.json"], {
+      cwd: projectRoot!,
+      env: {
+        PHRASE_PLATFORM_API_TOKEN: "platform-token",
+        GITHUB_TOKEN: "run-token",
+        GITHUB_REPOSITORY: "example/app",
+        GITHUB_ACTIONS: "true",
+      },
+      fetch,
+      stdout: (message) => stdout.push(message),
+      stderr: (message) => stderr.push(message),
+    });
+    expect(stderr).toEqual([]);
+    expect(exitCode).toBe(0);
+    expect(record.phase).toBe("cancelled");
+    expect(stdout.filter((line) => line.startsWith("::notice"))).toEqual([
+      "::notice title=i18n-pipeline::Batch aaaaaaaaaaaa retired: All final-step Phrase jobs were cancelled; the next sync submits the latest source",
+    ]);
+  });
+
+  it("prints one escaped retirement notice per batch in Actions and still exits 1 for mixed failures", async () => {
+    await prepareReconcileProject();
+    const reason =
+      "All final-step Phrase jobs were cancelled (100%)\r\nNext sync submits the latest source";
+    const cancelled: PhraseReconcileResult = {
+      batchKey: "a".repeat(64),
+      phraseLocale: "fr",
+      phase: "cancelled",
+      reason,
+    };
+    const results = [
+      cancelled,
+      { ...cancelled, phraseLocale: "ja" },
+      { ...cancelled, batchKey: "b".repeat(64) },
+    ];
+    const notices = (stdout: string[]) => stdout.filter((line) => line.startsWith("::notice"));
+    const retired = await runReconcileWithResults(results, "true");
+    expect(retired.exitCode).toBe(0);
+    expect(notices(retired.stdout)).toEqual([
+      "::notice title=i18n-pipeline::Batch aaaaaaaaaaaa retired: All final-step Phrase jobs were cancelled (100%25)%0D%0ANext sync submits the latest source",
+      "::notice title=i18n-pipeline::Batch bbbbbbbbbbbb retired: All final-step Phrase jobs were cancelled (100%25)%0D%0ANext sync submits the latest source",
+    ]);
+    const mixed = await runReconcileWithResults([
+      ...results,
+      { batchKey: "c".repeat(64), phase: "failed", reason: "import failed" },
+    ]);
+    expect(mixed.exitCode).toBe(1);
+    expect(notices(mixed.stdout)).toEqual([]);
   });
 
   it("returns success for invalid translations but fails for pipeline errors", async () => {

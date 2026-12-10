@@ -785,6 +785,96 @@ describe("serialized Phrase submissions", () => {
     expect(s.phrase.createJobCalls).toBe(2);
   });
 
+  it.each(["ready", "cancelled"] as const)(
+    "releases a %s reservation for newer source when all final jobs were cancelled",
+    async (phase) => {
+      const s = makeJapaneseWorkflowScenario();
+      s.phrase.jobParts.push({ uid: "review-fr", targetLang: "fr", workflowLevel: 2 });
+      const first = await s.workflow.submit(s.input);
+      const stored = s.state.records.get(first.key)!;
+      expect(stored.record.phase).toBe("ready");
+      stored.record.phase = phase;
+      if (phase === "cancelled") {
+        // A retired reservation needs no live lookup, even if Phrase has recycled its jobs.
+        s.phrase.inaccessibleJobUids.add("review-fr");
+        s.phrase.inaccessibleJobUids.add("job-ja");
+      }
+      s.phrase.jobStatuses.set("review-fr", "CANCELLED");
+      s.phrase.jobStatuses.set("job-ja", "CANCELED");
+      s.phrase.jobParts = [
+        { uid: "next-fr", targetLang: "fr", workflowLevel: 1 },
+        { uid: "next-ja", targetLang: "ja", workflowLevel: 1 },
+      ];
+      const sourceBytes = new TextEncoder().encode('{"greeting":{"defaultMessage":"New"}}');
+      s.repository.baseSourceBytes = sourceBytes;
+      const next = await s.workflow.submitWithOutcome({
+        ...s.input,
+        sourceCommit: "next-source",
+        sourceBytes,
+      });
+      expect(next).toMatchObject({ createdThisRun: true, batch: { sourceCommit: "next-source" } });
+      expect(next.batch.key).not.toBe(first.key);
+      expect((await s.state.readBatch(first.key))?.record.phase).toBe(phase);
+    },
+  );
+
+  it.each(["COMPLETED", "NEW", "DELIVERED", "DECLINED", "REJECTED"])(
+    "requires explicit recovery when a cancellation is mixed with %s",
+    async (otherStatus) => {
+      const s = makeJapaneseWorkflowScenario();
+      const first = await s.workflow.submit(s.input);
+      s.phrase.jobStatuses.set("job-fr", "CANCELLED");
+      s.phrase.jobStatuses.set("job-ja", otherStatus);
+      const input = {
+        ...s.input,
+        config: {
+          ...s.input.config,
+          sourceCatalog: { ...config.sourceCatalog, importSettingsUid: "next-settings" },
+        },
+      };
+      const next = await s.workflow.submitWithOutcome(input);
+      expect(next.deferred?.kind).toBe("recovery-required");
+      expect(next.batch.key).toBe(first.key);
+      expect(s.phrase.createJobCalls).toBe(1);
+      if (otherStatus === "NEW" || otherStatus === "DELIVERED") {
+        const recovery = await s.workflow.submitWithOutcome({ ...input, retryFailed: true });
+        expect(recovery.deferred?.kind).toBe("in-progress");
+        expect(s.phrase.createJobCalls).toBe(1);
+      }
+    },
+  );
+
+  it("starts a new attempt for the same source without reviving a cancelled record", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    const first = await s.workflow.submit(s.input);
+    s.phrase.jobStatus = "CANCELLED";
+    // Before reconcile records retirement, same-source submit still reuses the ready attempt.
+    expect(await s.workflow.submitWithOutcome(s.input)).toMatchObject({
+      batch: { key: first.key, phase: "ready" },
+      createdThisRun: false,
+    });
+    expect(await s.workflow.reconcile({ ...phrasePins })).toMatchObject([
+      { phase: "cancelled", phraseLocale: "fr" },
+      { phase: "cancelled", phraseLocale: "ja" },
+    ]);
+    const retired = await s.state.readBatch(first.key);
+    expect(retired?.record.phase).toBe("cancelled");
+    s.phrase.jobStatus = "NEW";
+    for (const job of first.jobs) s.phrase.inaccessibleJobUids.add(job.uid);
+    s.phrase.jobParts = [
+      { uid: "next-fr", targetLang: "fr", workflowLevel: 1 },
+      { uid: "next-ja", targetLang: "ja", workflowLevel: 1 },
+    ];
+    const next = await s.workflow.submitWithOutcome({ ...s.input, ...phrasePins });
+    expect(next).toMatchObject({
+      batch: { phase: "ready", attempt: 1, retryParentBatchKey: first.key },
+      createdThisRun: true,
+    });
+    expect(next.batch.key).not.toBe(first.key);
+    expect(await s.state.readBatch(first.key)).toEqual(retired);
+    expect(s.phrase.createJobCalls).toBe(2);
+  });
+
   it("does not block newer source on a definite job-creation failure", async () => {
     const s = makeJapaneseWorkflowScenario();
     s.phrase.createError = new PhraseApiError("Phrase API returned HTTP 403", 403);
@@ -824,6 +914,28 @@ describe("serialized Phrase submissions", () => {
         expect(outcome.createdThisRun).toBe(true);
       }
     }
+  });
+
+  it("ignores the newest legacy record when it is cancelled and checks the older active batch", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    const first = await s.workflow.submit(s.input);
+    await s.state.createBatch({
+      ...first,
+      key: "a".repeat(64),
+      phase: "cancelled",
+      createdAt: new Date(Date.parse(first.createdAt) + 1000).toISOString(),
+    });
+    s.state.submissions.clear();
+    s.phrase.jobStatus = "NEW";
+    const outcome = await s.workflow.submitWithOutcome({
+      ...s.input,
+      config: {
+        ...s.input.config,
+        sourceCatalog: { ...config.sourceCatalog, importSettingsUid: "next-settings" },
+      },
+    });
+    expect(outcome.batch.key).toBe(first.key);
+    expect(outcome.deferred?.kind).toBe("in-progress");
   });
 
   it("fails closed after a crash between batch creation and reservation, then recovers without an operator", async () => {
@@ -6752,8 +6864,129 @@ describe("PhraseWorkflow submission", () => {
     expect(phrase.targetDownloadCalls).toBe(3);
   });
 
+  it.each(["ready", "importing"] as const)(
+    "retires a %s batch when all final-step Phrase jobs are cancelled",
+    async (phase) => {
+      const s = makeJapaneseWorkflowScenario();
+      s.phrase.jobParts.push({ uid: "review-fr", targetLang: "fr", workflowLevel: 2 });
+      const batch = await s.workflow.submit(s.input);
+      s.state.records.get(batch.key)!.record.phase = phase;
+      s.phrase.jobStatuses.set("review-fr", "CANCELLED");
+      s.phrase.jobStatuses.set("job-ja", "CANCELED");
+
+      const results = await s.workflow.reconcile();
+
+      expect(results.map(({ phraseLocale, phase }) => [phraseLocale, phase])).toEqual([
+        ["fr", "cancelled"],
+        ["ja", "cancelled"],
+      ]);
+      const stored = await s.state.readBatch(batch.key);
+      expect(stored?.record).toMatchObject({ phase: "cancelled", locales: batch.locales });
+      expect(stored?.record.failureReason).toContain("the next sync submits the latest source");
+      expect(s.phrase.targetDownloadCalls).toBe(0);
+      const lookups = s.phrase.getJobCalls.length;
+      expect(await s.workflow.reconcile(phrasePins)).toEqual([]);
+      expect(s.phrase.getJobCalls).toHaveLength(lookups);
+    },
+  );
+
   it.each([
-    ["cancelled", "CANCELLED", "OK"],
+    ["COMPLETED", "pr-created"],
+    ["DECLINED", "failed"],
+    ["REJECTED", "failed"],
+  ])("still fails a cancelled locale when the other final job is %s", async (status, phase) => {
+    const s = makeJapaneseWorkflowScenario();
+    const batch = await s.workflow.submit(s.input);
+    s.phrase.jobStatuses.set("job-fr", "CANCELLED");
+    s.phrase.jobStatuses.set("job-ja", status);
+
+    const results = await s.workflow.reconcile();
+
+    expect(results).toMatchObject([
+      {
+        phraseLocale: "fr",
+        phase: "failed",
+        reason: "Final Phrase job ended with status CANCELLED",
+      },
+      { phraseLocale: "ja", phase },
+    ]);
+    expect((await s.state.readBatch(batch.key))?.record.locales.fr?.phase).toBe("failed");
+  });
+
+  it.each([503, 404])(
+    "does not retire from stale cancelled status when a job lookup returns %i",
+    async (status) => {
+      const s = makeJapaneseWorkflowScenario();
+      s.phrase.jobStatus = "CANCELLED";
+      const batch = await s.workflow.submit(s.input);
+      s.phrase.getJobErrors.set(
+        "job-ja",
+        new PhraseApiError(`Phrase API returned HTTP ${status}`, status),
+      );
+      const next = await s.workflow.submitWithOutcome({
+        ...s.input,
+        config: {
+          ...s.input.config,
+          sourceCatalog: { ...config.sourceCatalog, importSettingsUid: "next-settings" },
+        },
+      });
+      expect(next.deferred?.kind).toBe(status === 404 ? "in-progress" : "lookup-failed");
+      expect(await s.workflow.reconcile()).toMatchObject([
+        { phraseLocale: "fr", phase: "failed" },
+        { phraseLocale: "ja", phase: "retrying" },
+      ]);
+
+      s.phrase.getJobErrors.delete("job-ja");
+      // The failed locale is not refreshed; its stored cancellation suffices.
+      s.phrase.getJobErrors.set("job-fr", new Error("Should not refresh a failed locale"));
+      expect(await s.workflow.reconcile()).toMatchObject([
+        { phraseLocale: "ja", phase: "cancelled" },
+      ]);
+      expect((await s.state.readBatch(batch.key))?.record).toMatchObject({
+        phase: "cancelled",
+        locales: { fr: { phase: "failed" }, ja: { phase: "pending" } },
+      });
+    },
+  );
+
+  it("reports batch retirement even when all cancelled locales were already failed", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    s.phrase.jobStatus = "CANCELLED";
+    const batch = await s.workflow.submit(s.input);
+    const { record } = s.state.records.get(batch.key)!;
+    record.locales = { fr: { phase: "failed" }, ja: { phase: "failed" } };
+    const lookups = s.phrase.getJobCalls.length;
+
+    expect(await s.workflow.reconcile()).toEqual([
+      expect.objectContaining({ batchKey: batch.key, phase: "cancelled" }),
+    ]);
+    expect((await s.state.readBatch(batch.key))?.record.phase).toBe("cancelled");
+    expect(s.phrase.getJobCalls).toHaveLength(lookups);
+  });
+
+  it("does not retire a batch with a delivered locale even if all jobs are cancelled", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    const batch = await s.workflow.submit(s.input);
+    s.phrase.jobStatuses.set("job-ja", "NEW");
+    await s.workflow.reconcile();
+    s.phrase.jobStatus = "CANCELLED";
+    s.phrase.jobStatuses.set("job-ja", "CANCELED");
+    const next = await s.workflow.submitWithOutcome({
+      ...s.input,
+      config: {
+        ...s.input.config,
+        sourceCatalog: { ...config.sourceCatalog, importSettingsUid: "next-settings" },
+      },
+    });
+    expect(next.deferred?.kind).toBe("recovery-required");
+    expect((await s.workflow.reconcile()).map(({ phase }) => phase)).toEqual(["failed", "failed"]);
+    expect((await s.state.readBatch(batch.key))?.record).toMatchObject({
+      phase: "ready",
+      locales: { fr: { phase: "pr-created" }, ja: { phase: "failed" } },
+    });
+  });
+
+  it.each([
     ["declined", "DECLINED", "OK"],
     ["rejected", "REJECTED", "OK"],
     ["import error", "COMPLETED", "ERROR"],
