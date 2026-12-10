@@ -166,7 +166,7 @@ After the pilot round trip, restore the triggers from the [example callers](../e
 
 - **Submit** runs on a push to the default branch that changes the source input or the Phrase config, and on a weekday schedule so a submission deferred while Phrase work was in flight is picked up without another push. Watch the Phrase config and actual source input: use `frontendTemplate.path` when `frontendTemplate.generateSourceCatalog` is true, otherwise `sourceCatalog.path`. A rerun for unchanged source reuses its batch instead of creating a second Phrase job. A config change that Phrase sees, such as adding a target locale, submits a new batch for every locale; see [how batches are keyed](phrase-operations.md#batches).
 - **Reconcile** runs on a schedule. Pick your own minute, away from the top of the hour. Scheduled workflows run from the default branch only.
-- Keep `workflow_dispatch` on both. The submit dispatch offers `retry-failed` for a batch that failed in Phrase.
+- Keep `workflow_dispatch` on both. The submit dispatch offers `retry-failed` for failed batches and partial cancellations. [Full cancellation before any locale PR](phrase-operations.md#cancelling-stale-phrase-jobs) retires the batch without a failure alert and does not need this flag. For unchanged source, dispatch reconcile before submit so submit can start a fresh attempt.
 - Restrict the Phrase environment's deployment refs to the default branch, and do not add required reviewers.
 - A person's `PHRASE_PLATFORM_API_TOKEN` may serve until a dedicated technical user exists; then replace it with a technical-user token scoped to the business unit that owns the Phrase project. A Phrase Service Account is not an option for submit: its bot user [cannot create jobs](https://support.phrase.com/hc/en-us/articles/29488404284316-Service-Accounts). See [Phrase credentials](phrase-tms.md#phrase-credentials).
 - **Trap: an environment with required reviewers.** A scheduled run then waits for approval and never starts on its own.
@@ -187,10 +187,10 @@ Stop the automation first, then decide what to keep.
 1. Disable the two caller workflows in the Actions tab, or remove their `push` and `schedule` triggers. Nothing runs after that.
 2. Keep the state branch (`i18n-tms-state` in the example). Never delete it or its records. It is the only record of which Phrase jobs exist. Without it the next submit creates a new Phrase job for a source that was already sent, translators receive duplicate work, and reconcile no longer knows about the jobs in progress.
 3. Leave open locale pull requests open, or merge them. Disabling the workflows leaves PRs intact; after resuming, reconcile refreshes eligible open PRs from Phrase. Closing one without merging does not fail the locale. A closed PR is checked for reopening while its batch remains active; reopening resumes re-export only while the branch head remains tooling-owned. Once a reconcile observes every PR in the batch merged or closed, the batch completes, and reopening afterward does not resume automation.
-4. Phrase jobs keep running. The tooling never cancels them. Cancel in Phrase the ones you no longer want; cancellation fails undelivered locales. For a locale with an open PR, it blocks refresh and reports failure while preserving the PR record. See [Cancelling stale Phrase jobs](phrase-operations.md#cancelling-stale-phrase-jobs).
+4. Phrase jobs keep running. The tooling never cancels them. To abandon a batch before any locale PR exists, cancel every locale's final-step job in Phrase; when automation resumes, reconcile retires the batch without a failure alert. Partial cancellation still fails the affected locales. For a locale with an open PR, cancellation blocks refresh and reports failure while preserving the PR. See [Cancelling stale Phrase jobs](phrase-operations.md#cancelling-stale-phrase-jobs).
 5. To return to an earlier tooling version, pin `uses:` back to the previous reviewed commit SHA.
 
-To resume, enable the workflows again. Reconcile continues from the stored state and submit skips sources it has already sent.
+To resume, enable the workflows again. Reconcile continues from the stored state. Submit normally reuses unchanged source, but starts a new attempt after reconcile retires a cancelled batch.
 
 ## Agent prompt
 

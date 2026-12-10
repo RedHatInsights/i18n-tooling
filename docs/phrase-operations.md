@@ -19,6 +19,7 @@ Submit runs when a merge changes the configured source paths, or when the submit
 | `pr-created` | Review the locale PR and its 🌐 Translation check comment. |
 | `pr-paused` | Reviewer commits prevent automation from updating the open locale PR. This does not fail the run. Merge or close the PR to resume normal handling. |
 | `superseded` | Delivery stopped because the batch's Frontend template or committed FEO catalog no longer matches its source, or an earlier tooling release replaced it with newer source. Follow the newer batch. See [superseded PRs](#superseded-batches). |
+| `cancelled` | Every final-step Phrase job was cancelled and no locale PR was created. The batch is retired without failing the run. The next sync can submit the latest source. |
 
 ## Locale pull requests
 
@@ -38,7 +39,7 @@ Batches live on the state branch under `.github/i18n-state/batches/`; the GitHub
 
 ### Serialized submissions
 
-Only one Phrase batch may be in flight per repository, source catalog path and registered base branch. Each scope has a **submission reservation** naming its latest batch. Before creating a different batch, submit refreshes that batch's jobs in Phrase. Every configured locale's final workflow step must be `COMPLETED`; a tooling `completed` phase or an earlier workflow step is not sufficient. Open locale PRs do not hold the reservation.
+Only one Phrase batch may be in flight per repository, source catalog path and registered base branch. Each scope has a **submission reservation** naming its latest batch. Before creating a different batch, submit refreshes that batch's jobs in Phrase. Normally, every configured locale's final workflow step must be `COMPLETED`; a tooling `completed` phase or an earlier workflow step is not sufficient. Open locale PRs do not hold the reservation once the jobs are `COMPLETED`. An entirely cancelled batch with no locale PRs also releases the reservation; see [cancelling stale Phrase jobs](#cancelling-stale-phrase-jobs).
 
 While work is incomplete, submit reports **deferred**, names the source commit it did not submit, links the blocking final-step jobs and creates no replacement jobs. Continue running reconcile. Changes accumulate on the base branch; the next sync after completion picks its latest snapshot, not intermediate commits. The reusable submit workflow checks out the latest configured base and pins its HEAD for the CLI. Standalone CLI/API callers must likewise supply the latest base snapshot and matching source bytes.
 
@@ -46,20 +47,20 @@ While work is incomplete, submit reports **deferred**, names the source commit i
 | --- | --- | --- | --- |
 | in progress | A final-step job is not `COMPLETED` yet, or job creation is still being confirmed. | 0 | None; a later sync submits the latest source. |
 | lookup failed | Phrase status could not be read. | 1 | None if transient; a later sync checks again. A lookup failure never releases the reservation. |
-| recovery required | A final-step job failed or was cancelled, a stored job no longer verifies (for example, it was moved to the recycle bin), or a job-create outcome is unknown with saved jobs. | 1 | See [recovering a blocked scope](#recovering-a-blocked-scope). |
+| recovery required | A final-step job failed, cancellation did not qualify for retirement, a stored job no longer verifies (for example, it was moved to the recycle bin), or a job-create outcome is unknown with saved jobs. | 1 | See [recovering a blocked scope](#recovering-a-blocked-scope). |
 
-The reservation is enforced in tooling, not hub queue state. It lives under `<state.directory>/submissions/<scope-digest>.json` and is written with a compare-and-swap after the new batch record exists and before any Phrase job is created, so it always names a readable batch. Of two concurrent submissions with different identities, the loser voids its own job-less record and reports deferred. Reservations never expire. A batch that failed before Phrase created any job does not block. Before a scope's first reservation, the newest legacy batch that is not `completed`, `superseded` or job-less stands in for it.
+The reservation is enforced in tooling, not hub queue state. It lives under `<state.directory>/submissions/<scope-digest>.json` and is written with a compare-and-swap after the new batch record exists and before any Phrase job is created, so it always names a readable batch. Of two concurrent submissions with different identities, the loser voids its own job-less record and reports deferred. Reservations never expire. A batch that failed before Phrase created any job does not block. Before a scope's first reservation, the newest legacy batch that is not `completed`, `superseded`, `cancelled` or job-less stands in for it.
 
 #### Recovering a blocked scope
 
-Run `tms submit --retry-failed` (workflow input `retry-failed: true`) against the latest base. When every blocking locale is either `COMPLETED` or failed and none is still in progress, this explicitly releases the failed batch and submits the latest source as a new batch. Fix or cancel the failing jobs in Phrase first, and confirm translator work has been saved. For an unknown outcome with saved jobs, inspect Phrase and bind or void the batch as described under [missing or ambiguous Phrase jobs](#missing-or-ambiguous-phrase-jobs). Do not delete the reservation to bypass uncertain work.
+Run `tms submit --retry-failed` (workflow input `retry-failed: true`) against the latest base. When every blocking locale is `COMPLETED`, failed or cancelled and none is still in progress, this explicitly releases the failed batch and submits the latest source as a new batch. Fix or cancel the failing jobs in Phrase first, and confirm translator work has been saved. For an unknown outcome with saved jobs, inspect Phrase and bind or void the batch as described under [missing or ambiguous Phrase jobs](#missing-or-ambiguous-phrase-jobs). Do not delete the reservation to bypass uncertain work.
 
 Completed translations remain deliverable after base English advances. New locale branches use the submitted commit when the current source differs; they still target the registered base branch. FEO YAML is generated against that immutable snapshot. Normal merge conflicts, draft validation and reviewer-edit protections remain consumer-owned safeguards.
 
-**Phases:** `creating` → `importing` → `ready` → `completed`, or `failed` / `superseded`.
+**Phases:** `creating` → `importing` → `ready` → `completed`, or `failed` / `superseded` / `cancelled`.
 
 - `ready` lasts while any locale PR is open. The batch becomes `completed` once every locale is final and every PR is merged or closed. Reopening a PR after that does not resume automation.
-- `failed` and `superseded` batches are not reconciled again, except that submit may move past an empty stuck batch after voiding it.
+- `failed`, `superseded` and `cancelled` batches leave active reconciliation. Superseded PRs can still be checked for replacement, but a cancelled batch is never revived.
 - `COMPLETED` on the final Phrase workflow step is the only success signal; `DELIVERED` is not.
 - `per-locale` targets deliver each locale independently, including exports with errors or warnings (delivered as drafts under the [readiness policy](#locale-pull-requests)). An `all-locales` target waits for every locale's final job and stays pending while another locale has validation errors, including errors on an existing draft PR.
 - Reconciliation exports from one final job part per catalog and locale.
@@ -72,7 +73,13 @@ A batch for an earlier source stays `ready` while its locale PRs are open; base-
 
 ### Cancelling stale Phrase jobs
 
-The tooling never cancels Phrase jobs or bypasses them because newer source exists. Finish the active work instead. A deliberately cancelled or abandoned final job keeps blocking newer submissions until you [recover the scope](#recovering-a-blocked-scope) explicitly. Open PRs remain protected and are not automatically discarded.
+The tooling never cancels Phrase jobs just because newer source exists. Finish active work unless you intend to abandon the batch. To retire it, cancel **every configured locale's final-step job** in Phrase (`CANCELLED` or `CANCELED`), not just an earlier workflow step. No locale may already have a PR recorded, even a closed one. Unreadable statuses are not evidence of cancellation.
+
+Reconcile records an `importing` or `ready` batch as `cancelled` and skips it on later runs. Retirement alone exits 0 and emits one informational GitHub Actions notice per batch, not a warning or failure alert. Submit can release the reservation for changed source as soon as live statuses meet the same rule, without writing retirement state. It then submits the latest source without `--retry-failed`.
+
+If the latest source is unchanged and the batch is still `ready`, the first sync's submit reuses that batch. Reconcile retires it; the second sync's submit starts a fresh attempt for the same source. If reconcile already retired it, only one sync is needed.
+
+Partial cancellation, or cancellation after a locale PR was created, is not retirement. Reconcile still reports affected undelivered locales as failures and preserves existing PRs. Submit reports `recovery required` for a known partial cancellation unless you [explicitly recover the scope](#recovering-a-blocked-scope) with `--retry-failed`. That flag does not bypass jobs still in progress.
 
 ### Retrying a failed batch
 
