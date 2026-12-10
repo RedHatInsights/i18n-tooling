@@ -126,6 +126,7 @@ describe("Phrase consumer example", () => {
         return phraseExportBytes;
       },
     };
+    const sourceCommit = "a".repeat(40);
     const repository: PhraseWorkflowRepository = {
       async resolveCommit() {
         return "base-commit";
@@ -178,7 +179,7 @@ describe("Phrase consumer example", () => {
     await workflow.submit({
       repository: "example/consumer",
       baseRef: "main",
-      sourceCommit: "abc123",
+      sourceCommit,
       sourceBytes,
       config,
     });
@@ -379,7 +380,7 @@ describe("Phrase consumer example", () => {
     await workflow.submit({
       repository: "example/consumer",
       baseRef: "main",
-      sourceCommit: "def456",
+      sourceCommit: "d".repeat(40),
       sourceBytes: textSourceBytes,
       config: textConfig,
     });

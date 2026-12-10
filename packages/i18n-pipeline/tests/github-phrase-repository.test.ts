@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CatalogAdapterRegistry, inlineFeoLocale } from "../src/index.js";
 import { GitHubPhraseRepository, GitHubRepositoryError } from "../src/github-phrase-repository.js";
+import { decodePhraseBatchRecord, PhraseStateRecordError } from "../src/phrase-state.js";
 import {
   PhraseBatchStateConflictError,
   PhraseWorkflow,
@@ -9,6 +10,7 @@ import {
   type PhraseLocalePullRequest,
   type PhraseLocalePullRequestUpdate,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
 const baseCommitSha = "a".repeat(40);
 const noToolingCommitWrite = async (_pendingSha: string, _previousHeadSha: string | null) => {};
@@ -36,15 +38,14 @@ function commitDetails(sha: string, options: { paths?: string[] } = {}) {
   };
 }
 
-function batchRecord(key = "a".repeat(64)): PhraseBatchRecord {
-  return {
+function batchRecord(sourceDigest = "b".repeat(64)): PhraseBatchRecord {
+  return withDerivedKey<Omit<PhraseBatchRecord, "key">>({
     schema: 1,
-    key,
     phase: "creating",
     repository: "example/app",
     baseRef: "phrase-pilot",
-    sourceCommit: "abc123",
-    sourceDigest: "b".repeat(64),
+    sourceCommit: baseCommitSha,
+    sourceDigest,
     config: {
       projectUid: "project-uid",
       region: "us",
@@ -63,8 +64,138 @@ function batchRecord(key = "a".repeat(64)): PhraseBatchRecord {
     jobs: [],
     warningCount: 0,
     locales: { fr: { phase: "pending" } },
-  };
+  });
 }
+
+describe("Phrase batch state decoder", () => {
+  it("validates a current record without dropping unknown fields", () => {
+    const batch = batchRecord();
+    const record = {
+      ...batch,
+      attempt: 0,
+      futureField: { value: true },
+      jobs: [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, futureField: true }],
+      locales: {
+        fr: {
+          phase: "pr-created",
+          pullRequestUrl: "https://github.com/example/app/pull/7",
+          pullRequestBranch: `i18n/phrase-${batch.key.slice(0, 16)}-fr`,
+          toolingCommitShas: [baseCommitSha],
+          futureField: true,
+        },
+      },
+    };
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
+  });
+
+  it("accepts a legacy validation failure and pending commit without an attempt", () => {
+    const record = batchRecord();
+    record.locales.fr = { phase: "validation-failed", pendingToolingCommitSha: baseCommitSha };
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
+  });
+
+  it.each([
+    ["locales", { locales: undefined }],
+    ["jobs", { jobs: undefined }],
+    ["config", { config: undefined }],
+    ["phase", { phase: "done" }],
+    ["locales entry.phase", { locales: { fr: { phase: "done" } } }],
+    ["locales entry", { locales: { fr: null } }],
+    [
+      "locales entry.pullRequestBranch",
+      { locales: { fr: { phase: "pending", pullRequestBranch: "main" } } },
+    ],
+    [
+      "locales entry.pullRequestUrl",
+      {
+        locales: {
+          fr: { phase: "pending", pullRequestUrl: "https://github.com/example/other/pull/7" },
+        },
+      },
+    ],
+    [
+      "locales entry.pullRequestUrl",
+      {
+        locales: {
+          fr: { phase: "pending", pullRequestUrl: "https://github.com/example/app/pull/7/files" },
+        },
+      },
+    ],
+    [
+      "locales: contains an entry not in config.targetLocales",
+      { locales: { de: { phase: "pending" } } },
+    ],
+    ["schema: unsupported state schema", { schema: 2 }],
+    [
+      "jobs[0].importStatus.status",
+      { jobs: [{ uid: "j", targetLang: "fr", workflowLevel: 1, importStatus: { status: "NEW" } }] },
+    ],
+    ["baseRef", { baseRef: "refs/heads/../main" }],
+    ["sourceCommit", { sourceCommit: "abc123" }],
+    ["sourceCommit", { sourceCommit: "A".repeat(40) }],
+    ["baseRef", { baseRef: "main\uD800" }],
+    ["failureReason", { failureReason: "\uDC00" }],
+    ["jobs[0].uid", { jobs: [{ uid: "\uD800", targetLang: "fr", workflowLevel: 1 }] }],
+    ["jobs[0].targetLang", { jobs: [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }] }],
+    [
+      "locales entry.validationWarnings[0]",
+      { locales: { fr: { phase: "pending", validationWarnings: ["\uD800"] } } },
+    ],
+  ])("rejects invalid %s", (path, overrides) => {
+    const record = { ...batchRecord(), ...overrides };
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(PhraseStateRecordError);
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(path);
+  });
+
+  it("rejects malformed Unicode in nested adapter options", () => {
+    const record = batchRecord();
+    record.config.sourceCatalog.options = { custom: ["\uD800"] };
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "config.sourceCatalog.options",
+    );
+  });
+
+  it("rejects the wrong batch prefix", () => {
+    const record = batchRecord();
+    record.locales.fr!.pullRequestBranch = "i18n/phrase-bbbbbbbbbbbbbbbb-fr";
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestBranch",
+    );
+  });
+
+  it("checks collisions with FEO aliases only for FEO configs", () => {
+    const batch = batchRecord();
+    batch.config.targetLocales.push({
+      phraseLocale: "he",
+      repositoryLocale: "he",
+      outputPath: "locales/he.json",
+    });
+    const record = withDerivedKey(batch);
+    record.locales.fr!.pullRequestBranch = `i18n/phrase-${record.key.slice(0, 16)}-iw`;
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
+    record.config.frontendTemplate = { path: "deploy/frontend.yaml" };
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestBranch: matches another configured target locale",
+    );
+  });
+
+  it("accepts a case-insensitive non-FEO branch slug and a valid surrogate pair", () => {
+    const record = batchRecord();
+    record.config.targetLocales[0]!.repositoryLocale = "fr-CA";
+    record.locales.fr!.pullRequestBranch = `i18n/phrase-${record.key.slice(0, 16)}-fr-ca`;
+    record.jobs = [{ uid: "job-😀", targetLang: "fr", workflowLevel: 1 }];
+    expect(decodePhraseBatchRecord(record, record.key)).toEqual(record);
+  });
+
+  it("validates PR URLs against the configured GitHub Enterprise origin", () => {
+    const record = batchRecord();
+    record.locales.fr!.pullRequestUrl = "https://git.example.org/example/app/pull/7";
+    expect(() => decodePhraseBatchRecord(record, record.key)).toThrow(
+      "locales entry.pullRequestUrl",
+    );
+    expect(decodePhraseBatchRecord(record, record.key, "https://git.example.org")).toEqual(record);
+  });
+});
 
 function openPullRequestHarness(
   initialHead: string,
@@ -88,10 +219,16 @@ function openPullRequestHarness(
     closeBeforeRefWrite?: boolean;
     laggingPullRequestHead?: boolean;
     apiUrl?: string;
+    branch?: string;
+    headRef?: string;
+    headRepository?: string;
     discovery?: "open" | "race" | "create" | "unsupported";
   } = {},
 ) {
   const outputPath = options.outputPath ?? "locales/fr.json";
+  const branch = options.branch ?? pullRequest.branch;
+  const origin = options.apiUrl ? new URL(options.apiUrl).origin : "https://github.com";
+  const pullRequestUrl = `${origin}/example/app/pull/7`;
   const calls: Array<{ url: string; method: string }> = [];
   const events: string[] = [];
   const refUpdateStatuses = [...(options.refUpdateStatuses ?? [])];
@@ -118,7 +255,7 @@ function openPullRequestHarness(
       return response([
         {
           state: "open",
-          html_url: "https://github.com/example/app/pull/7",
+          html_url: pullRequestUrl,
           head: { sha: branchHead },
         },
       ]);
@@ -128,7 +265,7 @@ function openPullRequestHarness(
       const requestedDraft = JSON.parse(String(init?.body)).draft;
       if (options.discovery === "create") {
         draft = requestedDraft;
-        return response({ html_url: "https://github.com/example/app/pull/7" }, 201);
+        return response({ html_url: pullRequestUrl }, 201);
       }
       return response({ message: "Validation Failed" }, 422);
     }
@@ -141,6 +278,8 @@ function openPullRequestHarness(
             : "open",
         head: {
           sha: options.laggingPullRequestHead ? initialHead : branchHead,
+          ref: options.headRef ?? branch,
+          repo: { full_name: options.headRepository ?? "example/app" },
         },
         draft,
         body: currentBody,
@@ -258,9 +397,9 @@ function openPullRequestHarness(
     if (url.endsWith("/git/refs") && method === "POST") {
       branchHead = JSON.parse(String(init?.body)).sha;
       currentContent = pendingContent ?? currentContent;
-      return response({ ref: "refs/heads/i18n/phrase-batch-fr" }, 201);
+      return response({ ref: `refs/heads/${branch}` }, 201);
     }
-    if (url.endsWith("/git/ref/heads/i18n/phrase-batch-fr") && method === "GET") {
+    if (url.endsWith(`/git/ref/heads/${branch}`) && method === "GET") {
       if (options.branchInitiallyAbsent && commitNumber === 0) return response({}, 404);
       return response({
         object: {
@@ -268,14 +407,14 @@ function openPullRequestHarness(
         },
       });
     }
-    if (url.endsWith("/git/refs/heads/i18n/phrase-batch-fr") && method === "PATCH") {
+    if (url.endsWith(`/git/refs/heads/${branch}`) && method === "PATCH") {
       const failedStatus = refUpdateStatuses.shift();
       if (failedStatus) return response({ message: "ref update failed" }, failedStatus);
       const body = JSON.parse(String(init?.body)) as { sha: string; force: boolean };
       expect(body.force).toBe(false);
       branchHead = body.sha;
       currentContent = pendingContent ?? currentContent;
-      return response({ ref: "refs/heads/i18n/phrase-batch-fr" });
+      return response({ ref: `refs/heads/${branch}` });
     }
     throw new Error(`Unexpected GitHub request: ${method} ${url}`);
   };
@@ -293,8 +432,8 @@ function openPullRequestHarness(
     draft: false,
     repository: "example/app",
     baseRef: "phrase-pilot",
-    branch: pullRequest.branch,
-    pullRequestUrl: "https://github.com/example/app/pull/7",
+    branch,
+    pullRequestUrl,
     headSha: branchHead,
     recordToolingCommitSha,
     title: pullRequest.title,
@@ -354,7 +493,7 @@ describe("GitHubPhraseRepository", () => {
     });
     expect(await repository.readSubmissionReservation(scope)).toBeUndefined();
     const first = batchRecord();
-    const second = batchRecord("b".repeat(64));
+    const second = batchRecord("c".repeat(64));
     const concurrent = await Promise.allSettled([
       repository.reserveSubmission(scope, first),
       repository.reserveSubmission(scope, second),
@@ -1468,6 +1607,25 @@ describe("GitHubPhraseRepository", () => {
     expect(signal).toBeInstanceOf(AbortSignal);
   });
 
+  it("rejects an incomplete batch from the GitHub state branch", async () => {
+    const key = "a".repeat(64);
+    const repository = new GitHubPhraseRepository({
+      repository: "example/app",
+      token: "github-run-token",
+      stateBranch: "i18n-state",
+      fetch: async () =>
+        response({
+          type: "file",
+          sha: "state-blob",
+          encoding: "base64",
+          content: Buffer.from(JSON.stringify({ schema: 1, key, phase: "ready" })).toString(
+            "base64",
+          ),
+        }),
+    });
+    await expect(repository.readBatch(key)).rejects.toThrow(PhraseStateRecordError);
+  });
+
   it("fails closed on stale state revisions and malformed state files", async () => {
     const record = batchRecord();
     const fetchStale: typeof globalThis.fetch = async () =>
@@ -1505,7 +1663,11 @@ describe("GitHubPhraseRepository", () => {
       const url = input instanceof Request ? input.url : String(input);
       calls.push({ url, init });
       if (url.endsWith("/pulls/7") && init?.method === "GET") {
-        return response({ state: "open", draft: false, head: { sha: "branch-head" } });
+        return response({
+          state: "open",
+          draft: false,
+          head: { sha: "branch-head", ref: pullRequest.branch, repo: { full_name: "example/app" } },
+        });
       }
       if (url.includes("/contents/locales/fr.json?ref=branch-head")) {
         return response({
@@ -1567,6 +1729,8 @@ describe("GitHubPhraseRepository", () => {
     await expect(repository.getPullRequestState(update.pullRequestUrl)).resolves.toEqual({
       state: "open",
       headSha: "branch-head",
+      headBranch: pullRequest.branch,
+      headRepository: "example/app",
     });
     await expect(repository.updateOpenPullRequest(update)).resolves.toEqual({
       changed: true,
@@ -1964,6 +2128,23 @@ describe("GitHubPhraseRepository", () => {
     },
   );
 
+  it.each([{ headRef: "feature/unrelated" }, { headRepository: "fork/app" }])(
+    "refuses a recorded PR update with the wrong head identity: %j",
+    async (identity) => {
+      const headSha = "c".repeat(40);
+      const harness = openPullRequestHarness(headSha, identity);
+      await expect(
+        harness.repository.updateOpenPullRequest(
+          harness.makeUpdate(noToolingCommitWrite, {
+            draft: true,
+            expectedToolingCommitSha: headSha,
+          }),
+        ),
+      ).rejects.toThrow("head does not match");
+      expect(harness.calls.map(({ method }) => method)).toEqual(["GET"]);
+    },
+  );
+
   const reviewerYamlCases = [
     "recorded PR",
     "discovered PR",
@@ -1980,17 +2161,18 @@ describe("GitHubPhraseRepository", () => {
       { "searchEntries.roles.title": "Reviewer correction" },
       "fr",
     );
+    const toolingSha = "b".repeat(40);
+    let record = batchRecord(createHash("sha256").update(source).digest("hex"));
+    const branch = `i18n/phrase-${record.key.slice(0, 16)}-fr`;
     const harness = openPullRequestHarness("reviewer-head", {
+      branch,
       currentContent: '{"searchEntries.roles.title":"Rôles"}',
       discovery: scenario === "branch without PR" ? "unsupported" : "open",
       branchInitiallyAbsent: scenario === "PR without branch",
       compare: () => ({ status: "ahead", commits: [], files: [] }),
-      additionalContentAtRef: (ref) => (ref === "tooling-head" ? template : reviewerYaml),
+      additionalContentAtRef: (ref) => (ref === toolingSha ? template : reviewerYaml),
     });
-    let record = batchRecord();
     record.phase = "ready";
-    record.sourceCommit = baseCommitSha;
-    record.sourceDigest = createHash("sha256").update(source).digest("hex");
     record.config.frontendTemplate = { path: "frontend.yaml" };
     record.config.targetAdapter = "icu-json";
     record.jobs = [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "COMPLETED" }];
@@ -1999,9 +2181,9 @@ describe("GitHubPhraseRepository", () => {
       ...(scenario === "recorded PR"
         ? { phase: "pr-created", pullRequestUrl, validationErrors: ["Prior validation error"] }
         : { phase: "pending" }),
-      pullRequestBranch: pullRequest.branch,
-      toolingCommitSha: "tooling-head",
-      toolingCommitShas: ["tooling-head"],
+      pullRequestBranch: branch,
+      toolingCommitSha: toolingSha,
+      toolingCommitShas: [toolingSha],
     };
     const expectedRecord = structuredClone(record);
     if (scenario !== "recorded PR") expectedRecord.locales.fr!.phase = "exporting";
@@ -2415,7 +2597,14 @@ describe("GitHubPhraseRepository", () => {
       if (url.endsWith("/pulls/7") && init?.method === "GET") {
         pullRequestChecks += 1;
         return pullRequestChecks < 3
-          ? response({ state: "open", head: { sha: branchHead } })
+          ? response({
+              state: "open",
+              head: {
+                sha: branchHead,
+                ref: pullRequest.branch,
+                repo: { full_name: "example/app" },
+              },
+            })
           : response({ state: "closed", merged_at: null });
       }
       if (url.includes(`/contents/locales/fr.json?ref=${branchHead}`)) {

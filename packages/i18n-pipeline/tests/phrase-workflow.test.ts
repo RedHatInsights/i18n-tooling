@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CatalogAdapterRegistry } from "../src/index.js";
 import { GitHubPhraseRepository } from "../src/github-phrase-repository.js";
 import { PhraseApiError, PhraseAuthError, type PhraseJobListPart } from "../src/phrase-client.js";
+import { batchIdentity, batchKey } from "../src/phrase-batch-identity.js";
 import {
   PhraseBatchStateConflictError,
   PhraseRepositoryError,
@@ -19,7 +21,9 @@ import {
   type PhraseWorkflowConfig,
   type PhraseWorkflowRepository,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
 
+const sourceCommitSha = "a".repeat(40);
 const sourceBytes = new TextEncoder().encode(
   '{"greeting":{"defaultMessage":"Hello {name}","description":"Greeting"}}',
 );
@@ -211,7 +215,7 @@ class FakePhrase {
     };
     const filename = this.jobFilenamesByUid.has(uid)
       ? this.jobFilenamesByUid.get(uid)
-      : (job.filename ?? "translation-template.json");
+      : (job.filename ?? this.expectedFilename);
     return {
       ...job,
       ...(filename === undefined ? {} : { filename }),
@@ -327,7 +331,7 @@ class FakeRepository implements PhraseWorkflowRepository {
     for (const [branch, headSha] of this.branchHeads) {
       if (headSha === ref) return this.branchFiles.get(branch)?.get(path) ?? null;
     }
-    return ref === "abc123" ? this.pinnedSourceBytes : this.baseSourceBytes;
+    return ref === sourceCommitSha ? this.pinnedSourceBytes : this.baseSourceBytes;
   }
 
   async listSourceChangeAuthors(input: { path: string; headCommit: string; baseCommit?: string }) {
@@ -362,21 +366,23 @@ class FakeRepository implements PhraseWorkflowRepository {
     this.pullRequestStateRequests.push(pullRequestUrl);
     const state = this.pullRequestStates.get(pullRequestUrl) ?? "open";
     const branch = this.pullRequestBranches.get(pullRequestUrl);
+    const headIdentity = branch ? { headBranch: branch, headRepository: "example/app" } : {};
     if (state !== "open") {
       const lastHead = branch ? this.branchHeads.get(branch) : undefined;
       const mergeCommitSha = this.pullRequestMergeCommits.get(pullRequestUrl);
       return state === "merged"
         ? {
             state,
+            ...headIdentity,
             ...(lastHead ? { headSha: lastHead } : {}),
             ...(mergeCommitSha ? { mergeCommitSha } : {}),
           }
-        : { state, ...(lastHead ? { headSha: lastHead } : {}) };
+        : { state, ...headIdentity, ...(lastHead ? { headSha: lastHead } : {}) };
     }
     const headSha =
       this.preverifiedRefUpdateHeadSha ?? (branch ? this.branchHeads.get(branch) : undefined);
     if (!headSha) throw new PhraseRepositoryError("Fake pull request has no branch head", 500);
-    return { state: "open", headSha };
+    return { state: "open", headSha, ...headIdentity };
   }
 
   async closePullRequest(pullRequestUrl: string): Promise<void> {
@@ -582,7 +588,7 @@ class FakeRepository implements PhraseWorkflowRepository {
   }
 
   private createCommitSha(): string {
-    return `tooling-${++this.commitNumber}`;
+    return (++this.commitNumber).toString(16).padStart(40, "0");
   }
 
   private pushCommit(
@@ -629,7 +635,7 @@ async function makeFindingsScenario(
   const batch = await workflow.submit({
     repository: "example/app",
     baseRef: "phrase-pilot",
-    sourceCommit: "abc123",
+    sourceCommit: sourceCommitSha,
     sourceBytes: scenarioSourceBytes,
     config: workflowConfig,
   });
@@ -694,7 +700,7 @@ function makeJapaneseWorkflowScenario(
   const input = {
     repository: "example/app",
     baseRef: "phrase-pilot",
-    sourceCommit: "abc123",
+    sourceCommit: sourceCommitSha,
     sourceBytes,
     config: japaneseConfig,
   };
@@ -766,7 +772,7 @@ describe("serialized Phrase submissions", () => {
       },
     };
     const pending = await s.workflow.submitWithOutcome(next);
-    expect(pending.deferred).toMatchObject({ kind: "in-progress", sourceCommit: "abc123" });
+    expect(pending.deferred).toMatchObject({ kind: "in-progress", sourceCommit: sourceCommitSha });
     expect(pending.deferred?.blockingJobs.map(({ uid }) => uid)).toEqual(["review-fr"]);
     // Partial failure: another locale still in flight, so --retry-failed must not release.
     s.phrase.jobStatuses.set("review-fr", "CANCELLED");
@@ -866,10 +872,12 @@ describe("serialized Phrase submissions", () => {
         JSON.stringify({ greeting: { defaultMessage: message } }),
       );
       s.repository.baseSourceBytes = bytes;
-      return { ...s.input, sourceCommit: message, sourceBytes: bytes };
+      const sourceCommit = createHash("sha1").update(bytes).digest("hex");
+      return { ...s.input, sourceCommit, sourceBytes: bytes };
     };
-    expect((await s.workflow.submitWithOutcome(newer("second"))).deferred?.sourceCommit).toBe(
-      "second",
+    const second = newer("second");
+    expect((await s.workflow.submitWithOutcome(second)).deferred?.sourceCommit).toBe(
+      second.sourceCommit,
     );
     s.phrase.jobStatuses.set("job-fr", "COMPLETED");
     expect((await s.workflow.submitWithOutcome(newer("third"))).deferred?.kind).toBe("in-progress");
@@ -885,7 +893,7 @@ describe("serialized Phrase submissions", () => {
     const latest = newer("latest");
     const next = await s.workflow.submitWithOutcome(latest);
     expect(next.createdThisRun).toBe(true);
-    expect(next.batch.sourceCommit).toBe("latest");
+    expect(next.batch.sourceCommit).toBe(latest.sourceCommit);
     expect(s.phrase.createJobCalls).toBe(2);
     expect((await s.workflow.submitWithOutcome(latest)).createdThisRun).toBe(false);
     expect(s.phrase.createJobCalls).toBe(2);
@@ -1591,7 +1599,7 @@ describe("PhraseWorkflow submission", () => {
     const result = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -1607,7 +1615,7 @@ describe("PhraseWorkflow submission", () => {
     const repeated = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -1631,7 +1639,7 @@ describe("PhraseWorkflow submission", () => {
       workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
         expectedProjectUid: "project-uid",
@@ -1818,7 +1826,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -1865,7 +1873,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -1914,7 +1922,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -1949,7 +1957,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -2086,7 +2094,7 @@ describe("PhraseWorkflow submission", () => {
         workflow.submit({
           repository: "example/app",
           baseRef: "phrase-pilot",
-          sourceCommit: "abc123",
+          sourceCommit: sourceCommitSha,
           sourceBytes,
           config: invalidConfig,
         }),
@@ -2119,7 +2127,7 @@ describe("PhraseWorkflow submission", () => {
         workflow.submit({
           repository: "example/app",
           baseRef: "phrase-pilot",
-          sourceCommit: "abc123",
+          sourceCommit: sourceCommitSha,
           sourceBytes: invalidSourceBytes,
           config,
         }),
@@ -2147,7 +2155,7 @@ describe("PhraseWorkflow submission", () => {
       workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       }),
@@ -2170,7 +2178,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -2201,7 +2209,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -2265,7 +2273,7 @@ describe("PhraseWorkflow submission", () => {
     const submitted = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -2338,7 +2346,7 @@ describe("PhraseWorkflow submission", () => {
     const submitted = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -2396,7 +2404,7 @@ describe("PhraseWorkflow submission", () => {
     const submitted = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -2457,7 +2465,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     };
@@ -2523,7 +2531,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: {
         ...config,
@@ -2596,6 +2604,80 @@ describe("PhraseWorkflow submission", () => {
     expect(phrase.createJobCalls).toBe(2);
   });
 
+  it.each([undefined, false, true])(
+    "recomputes persisted keys across chained retries and config adoption (project settings: %s)",
+    async (useProjectFileImportSettings) => {
+      const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...input.config,
+        sourceCatalog: {
+          ...input.config.sourceCatalog,
+          importSettingsUid: useProjectFileImportSettings ? undefined : "formatjs-settings",
+          useProjectFileImportSettings,
+        },
+      };
+      // Mirror the GitHub store's JSON round trip before deriving the key from saved fields.
+      const expectPersistedKey = async (batch: PhraseBatchRecord, attempt: number) => {
+        const record: PhraseBatchRecord = JSON.parse(
+          JSON.stringify((await state.readBatch(batch.key))!.record),
+        );
+        expect(record.attempt ?? 0).toBe(attempt);
+        expect(batchKey(batchIdentity(record, record.sourceDigest), record.attempt ?? 0)).toBe(
+          batch.key,
+        );
+        return record;
+      };
+
+      phrase.jobStatuses.set("job-ja", "CANCELLED");
+      const first = await workflow.submit(input);
+      await expectPersistedKey(first, 0);
+      expect(await workflow.reconcile()).toEqual([
+        expect.objectContaining({ phraseLocale: "fr", phase: "pr-created" }),
+        expect.objectContaining({ phraseLocale: "ja", phase: "failed" }),
+      ]);
+      const frBranch = (await state.readBatch(first.key))!.record.locales.fr!.pullRequestBranch;
+
+      phrase.expectedTargetLangs = ["ja"];
+      phrase.jobParts = [{ uid: "job-ja-retry", targetLang: "ja", workflowLevel: 1 }];
+      phrase.jobStatuses.set("job-ja-retry", "CANCELLED");
+      const retry = await workflow.submit({ ...input, retryFailed: true });
+      expect(await expectPersistedKey(retry, 1)).toMatchObject({
+        retryParentBatchKey: first.key,
+        locales: { fr: { pullRequestBatchKey: first.key, pullRequestBranch: frBranch } },
+      });
+      expect(await workflow.reconcile()).toContainEqual(
+        expect.objectContaining({ batchKey: retry.key, phraseLocale: "ja", phase: "failed" }),
+      );
+
+      phrase.jobParts = [{ uid: "job-ja-retry-again", targetLang: "ja", workflowLevel: 1 }];
+      const chainedRetry = await workflow.submit({ ...input, retryFailed: true });
+      expect(await expectPersistedKey(chainedRetry, 2)).toMatchObject({
+        retryParentBatchKey: retry.key,
+        locales: { fr: { pullRequestBatchKey: first.key, pullRequestBranch: frBranch } },
+      });
+      expect(await workflow.reconcile()).toContainEqual(
+        expect.objectContaining({
+          batchKey: chainedRetry.key,
+          phraseLocale: "ja",
+          phase: "pr-created",
+        }),
+      );
+
+      const changedConfig = {
+        ...input.config,
+        targetLocales: input.config.targetLocales.map((locale) =>
+          locale.phraseLocale === "ja" ? { ...locale, outputPath: "translations/ja.json" } : locale,
+        ),
+      };
+      const resumed = await workflow.submit({ ...input, config: changedConfig, retryFailed: true });
+      expect(resumed.key).toBe(chainedRetry.key);
+      expect((await expectPersistedKey(resumed, 2)).config).toEqual(
+        JSON.parse(JSON.stringify(changedConfig)),
+      );
+      expect(phrase.createJobCalls).toBe(3);
+    },
+  );
+
   it("re-exports a carried PR while the retry batch import is pending", async () => {
     const state = new MemoryStateStore();
     const phrase = new FakePhrase();
@@ -2620,7 +2702,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: {
         ...config,
@@ -2655,7 +2737,12 @@ describe("PhraseWorkflow submission", () => {
     const retried = await workflow.submit({ ...input, retryFailed: true });
 
     expect(retried.phase).toBe("importing");
-    expect(retried.locales.fr?.phase).toBe("pr-created");
+    expect(retried.locales.fr).toMatchObject({
+      phase: "pr-created",
+      pullRequestBatchKey: parent!.record.key,
+      pullRequestBranch: frenchBranch,
+    });
+    expect(retried.key).not.toBe(parent!.record.key);
 
     phrase.targetBytesByJob.set("job-fr", new TextEncoder().encode('{"greeting":"Salut {name}"}'));
     const results = await workflow.reconcile();
@@ -2708,7 +2795,7 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config: {
           ...config,
@@ -2723,8 +2810,8 @@ describe("PhraseWorkflow submission", () => {
       const [parent] = await state.listBatches();
       const branch = parent?.record.locales.fr?.pullRequestBranch;
       const initialSha = parent?.record.locales.fr?.toolingCommitSha;
-      const handoffPendingSha = "unreferenced-pending-commit";
-      const handoffOwnedSha = "older-owned-tooling-commit";
+      const handoffPendingSha = "1111111111111111111111111111111111111111";
+      const handoffOwnedSha = "2222222222222222222222222222222222222222";
       const parentWithPending = structuredClone(parent!.record);
       parentWithPending.locales.fr!.pendingToolingCommitSha = handoffPendingSha;
       parentWithPending.locales.fr!.toolingCommitShas = [
@@ -2819,7 +2906,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -2827,7 +2914,7 @@ describe("PhraseWorkflow submission", () => {
     const first = await workflow.submit(input);
     const later = await workflow.submit({
       ...input,
-      sourceCommit: "def456",
+      sourceCommit: "dddddddddddddddddddddddddddddddddddddddd",
       config: {
         ...config,
         targetLocales: [{ ...config.targetLocales[0]!, outputPath: "src/locales/fr.json" }],
@@ -2836,7 +2923,7 @@ describe("PhraseWorkflow submission", () => {
     });
 
     expect(later.key).toBe(first.key);
-    expect(later.sourceCommit).toBe("abc123");
+    expect(later.sourceCommit).toBe(sourceCommitSha);
     expect(phrase.createJobCalls).toBe(1);
     expect(later.config.targetLocales[0]?.outputPath).toBe("src/locales/fr.json");
     expect((await state.listBatches())[0]?.record.config.completionPolicy.default).toBe(
@@ -2858,7 +2945,7 @@ describe("PhraseWorkflow submission", () => {
       workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       }),
@@ -2884,7 +2971,7 @@ describe("PhraseWorkflow submission", () => {
       workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       }),
@@ -2906,7 +2993,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -2935,7 +3022,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3008,7 +3095,7 @@ describe("PhraseWorkflow submission", () => {
         "| --- | --- |",
         "| Phrase project | `project-uid` |",
         `| Batch | \`${scenario.batch.key.slice(0, 12)}\` |`,
-        "| Source commit | `abc123` |",
+        "| Source commit | `aaaaaaa` |",
         "| Final job | `job-fr` |",
         "",
         "</details>",
@@ -3240,7 +3327,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3290,7 +3377,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3347,7 +3434,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3356,7 +3443,7 @@ describe("PhraseWorkflow submission", () => {
     const created = (await state.listBatches())[0]!;
     const branch = created.record.locales.fr!.pullRequestBranch!;
     const initialHead = repository.branchHeads.get(branch)!;
-    const concurrentHead = "concurrent-tooling-commit";
+    const concurrentHead = "3333333333333333333333333333333333333333";
 
     state.beforeEveryUpdateConflict = (store, candidate) => {
       const current = store.records.get(candidate.key)!;
@@ -3414,7 +3501,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3435,7 +3522,10 @@ describe("PhraseWorkflow submission", () => {
       concurrentRecord.locales.fr = {
         ...locale,
         toolingCommitShas: [
-          ...new Set([...(locale.toolingCommitShas ?? []), `concurrent-${conflicts}`]),
+          ...new Set([
+            ...(locale.toolingCommitShas ?? []),
+            (1000 + conflicts).toString(16).padStart(40, "0"),
+          ]),
         ].slice(-20),
       };
       store.records.set(candidate.key, {
@@ -3450,7 +3540,7 @@ describe("PhraseWorkflow submission", () => {
     expect(repository.branchHeads.get(branch)).toBe(initialHead);
     const latest = await state.readBatch(created.record.key);
     expect(latest?.record.locales.fr?.toolingCommitShas).toEqual(
-      expect.arrayContaining(["concurrent-1", "concurrent-2", "concurrent-3"]),
+      expect.arrayContaining([1001, 1002, 1003].map((id) => id.toString(16).padStart(40, "0"))),
     );
   });
 
@@ -3467,7 +3557,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3526,7 +3616,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3571,7 +3661,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3647,7 +3737,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: warningConfig,
     });
@@ -3687,7 +3777,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3758,7 +3848,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -3797,7 +3887,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -3831,7 +3921,7 @@ describe("PhraseWorkflow submission", () => {
       await workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       });
@@ -3892,7 +3982,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -3969,7 +4059,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     });
@@ -4003,7 +4093,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -4036,7 +4126,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -4073,7 +4163,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -4106,7 +4196,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -4157,7 +4247,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -4209,7 +4299,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -4254,7 +4344,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: {
         ...config,
@@ -4348,7 +4438,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -4398,7 +4488,7 @@ describe("PhraseWorkflow submission", () => {
     await staleWorkflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -4442,7 +4532,7 @@ describe("PhraseWorkflow submission", () => {
       for (const [branch, headSha] of repository.branchHeads) {
         if (headSha === ref) return repository.branchFiles.get(branch)?.get(path) ?? null;
       }
-      return new TextEncoder().encode(ref === "abc123" ? template : baseTemplate);
+      return new TextEncoder().encode(ref === sourceCommitSha ? template : baseTemplate);
     };
     const workflow = new PhraseWorkflow({
       phrase,
@@ -4453,7 +4543,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -4478,6 +4568,47 @@ describe("PhraseWorkflow submission", () => {
     expect(yaml).not.toContain("base-updated");
     expect(yaml).toContain("zh-CN:\n          searchEntries.roles.title: 职务");
   });
+
+  it.each([false, true])(
+    "binds a legacy FEO locale to its canonical config (changed path: %s)",
+    async (changedPath) => {
+      const workflowConfig: PhraseWorkflowConfig = {
+        ...config,
+        frontendTemplate: { path: "frontend.yaml" },
+        targetLocales: [
+          { phraseLocale: "fr", repositoryLocale: "fr-CA", outputPath: "locales/fr.json" },
+        ],
+      };
+      const scenario = await makeFindingsScenario(
+        { "searchEntries.roles.title": { defaultMessage: "Roles" } },
+        { "searchEntries.roles.title": { defaultMessage: "Rôles" } },
+        workflowConfig,
+        "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      searchEntries:\n        - id: roles\n          title: Roles\n",
+      );
+      const stored = scenario.state.records.get(scenario.batch.key)!;
+      stored.record.config.targetLocales[0]!.repositoryLocale = "fr-ca";
+      if (changedPath)
+        stored.record.config.targetLocales[0]!.outputPath = ".github/workflows/x.yml";
+      const [result] = await scenario.workflow.reconcile({
+        config: workflowConfig,
+        repository: "example/app",
+      });
+      if (changedPath) {
+        expect(result).toMatchObject({
+          phase: "failed",
+          reason: expect.stringContaining("outputPath"),
+        });
+        expect(scenario.repository.pullRequests).toHaveLength(0);
+      } else {
+        expect(result?.phase).toBe("pr-created");
+        expect(scenario.repository.pullRequests[0]?.branch).toMatch(/-fr-ca$/);
+        expect(
+          (await scenario.state.readBatch(scenario.batch.key))?.record.config.targetLocales[0]
+            ?.repositoryLocale,
+        ).toBe("fr-ca");
+      }
+    },
+  );
 
   it("inlines a batch stored with a legacy non-canonical FEO locale under the canonical id", async () => {
     const template =
@@ -4525,7 +4656,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -4534,7 +4665,7 @@ describe("PhraseWorkflow submission", () => {
     stored!.record.config.targetLocales[0]!.repositoryLocale = "zh-cn";
     phrase.jobStatus = "COMPLETED";
 
-    const results = await workflow.reconcile();
+    const results = await workflow.reconcile({ config: zhConfig, repository: "example/app" });
 
     expect(results[0]?.phase).toBe("pr-created");
     const pullRequest = repository.pullRequests[0];
@@ -4552,9 +4683,14 @@ describe("PhraseWorkflow submission", () => {
     expect(report).toContain("> [!WARNING]");
     expect(report).toContain("| **W1** | — |");
     expect(report).toContain("fall back to English: searchEntries.users.title");
+    const next = await workflow.reconcile({ config: zhConfig, repository: "example/app" });
+    expect(next[0]?.phase).toBe("pr-created");
+    expect(
+      (await state.readBatch(stored!.record.key))?.record.locales.zh_cn?.pullRequestBranch,
+    ).toBe(pullRequest?.branch);
   });
 
-  it("preserves an implicit legacy PR branch when resubmitting canonical FEO config", async () => {
+  it("reconciles the literal iw branch after resubmitting canonical he FEO config", async () => {
     const template =
       "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      module:\n        defaultDocumentTitle: Home\n";
     const source = new TextEncoder().encode(
@@ -4595,7 +4731,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: canonicalConfig,
     };
@@ -4613,7 +4749,12 @@ describe("PhraseWorkflow submission", () => {
     phrase.targetBytes = new TextEncoder().encode(
       '{"module.defaultDocumentTitle":"Updated Hebrew home"}',
     );
-    const results = await workflow.reconcile();
+    const adopted = (await state.listBatches())[0]!.record;
+    expect(adopted.config.targetLocales[0]?.repositoryLocale).toBe("he");
+    const results = await workflow.reconcile({
+      config: canonicalConfig,
+      repository: input.repository,
+    });
 
     expect(results.find((result) => result.phraseLocale === "he")?.phase).toBe("pr-created");
     expect((await state.listBatches())[0]!.record.locales.he!.pullRequestBranch).toBe(
@@ -4660,7 +4801,7 @@ describe("PhraseWorkflow submission", () => {
       for (const [branch, headSha] of repository.branchHeads) {
         if (headSha === ref) return repository.branchFiles.get(branch)?.get(path) ?? null;
       }
-      return new TextEncoder().encode(ref === "abc123" ? template : baseTemplate);
+      return new TextEncoder().encode(ref === sourceCommitSha ? template : baseTemplate);
     };
     const workflow = new PhraseWorkflow({
       phrase,
@@ -4671,7 +4812,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: feoConfig,
     });
@@ -4749,7 +4890,7 @@ describe("PhraseWorkflow submission", () => {
       await workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes: source,
         config: feoConfig,
       });
@@ -4816,7 +4957,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: baseConfig,
     };
@@ -4827,7 +4968,11 @@ describe("PhraseWorkflow submission", () => {
       "fix(zh-CN): update Phrase translations for deploy/old-frontend.yaml",
     );
 
-    await workflow.submit({ ...input, sourceCommit: "def456", config: movedConfig });
+    await workflow.submit({
+      ...input,
+      sourceCommit: "dddddddddddddddddddddddddddddddddddddddd",
+      config: movedConfig,
+    });
     phrase.targetBytes = new TextEncoder().encode('{"searchEntries.roles.title":"职务"}');
     await workflow.reconcile();
 
@@ -4880,7 +5025,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     };
@@ -4897,13 +5042,13 @@ describe("PhraseWorkflow submission", () => {
     expect(
       new TextDecoder().decode(repository.pullRequests[0]?.additionalFiles?.[0]?.content),
     ).toContain("zh-CN:\n          searchEntries.roles.title: 角色");
-    expect(reads).toContainEqual({ path: "deploy/frontend.yaml", ref: "abc123" });
+    expect(reads).toContainEqual({ path: "deploy/frontend.yaml", ref: sourceCommitSha });
     expect(reads).toContainEqual({
       path: "deploy/frontend.yaml",
       ref: repository.baseCommit,
     });
     expect(reads.every(({ path }) => path !== zhConfig.sourceCatalog.path)).toBe(true);
-    await workflow.submit({ ...input, sourceCommit: "def456" });
+    await workflow.submit({ ...input, sourceCommit: "dddddddddddddddddddddddddddddddddddddddd" });
     expect(phrase.createJobCalls).toBe(1);
   });
 
@@ -4926,7 +5071,7 @@ describe("PhraseWorkflow submission", () => {
       .submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config: {
           ...config,
@@ -4975,7 +5120,7 @@ describe("PhraseWorkflow submission", () => {
     const repository = new FakeRepository();
     repository.onReadFile = (path, ref) => {
       if (path !== "deploy/frontend.yaml") return null;
-      return new TextEncoder().encode(ref === "abc123" ? template : invalidTemplate);
+      return new TextEncoder().encode(ref === sourceCommitSha ? template : invalidTemplate);
     };
     const workflow = new PhraseWorkflow({
       phrase,
@@ -4987,7 +5132,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: feoSourceBytes,
       config: zhConfig,
     });
@@ -4999,7 +5144,7 @@ describe("PhraseWorkflow submission", () => {
     expect(result).toMatchObject({ phase: "pr-created" });
     expect(stored?.record.phase).toBe("ready");
     expect(phrase.targetDownloadCalls).toBe(1);
-    expect(repository.pullRequests[0]?.baseCommit).toBe("abc123");
+    expect(repository.pullRequests[0]?.baseCommit).toBe(sourceCommitSha);
   });
 
   it("pins stale checks, Frontend reads, and the locale commit to one resolved base SHA", async () => {
@@ -5040,7 +5185,7 @@ describe("PhraseWorkflow submission", () => {
       reads.push({ path, ref });
       if (path !== "deploy/frontend.yaml") return null;
       return new TextEncoder().encode(
-        ref === "abc123" || ref === repository.baseCommit ? template : movedTemplate,
+        ref === sourceCommitSha || ref === repository.baseCommit ? template : movedTemplate,
       );
     };
     const workflow = new PhraseWorkflow({
@@ -5053,7 +5198,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config: zhConfig,
     });
@@ -5088,7 +5233,7 @@ describe("PhraseWorkflow submission", () => {
       workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config: { ...config, frontendTemplate: { path: "deploy/frontend.yaml" } },
       }),
@@ -5103,7 +5248,9 @@ describe("PhraseWorkflow submission", () => {
     const repository = new FakeRepository();
     repository.onReadFile = (path, ref) =>
       path === "deploy/frontend.yaml"
-        ? new TextEncoder().encode(ref === "abc123" ? template : template.replace("Roles", "Users"))
+        ? new TextEncoder().encode(
+            ref === sourceCommitSha ? template : template.replace("Roles", "Users"),
+          )
         : null;
     const phrase = new FakePhrase();
     phrase.expectedTargetLangs = ["zh_cn"];
@@ -5117,7 +5264,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: new TextEncoder().encode(
         '{\n  "searchEntries.roles.title": {\n    "defaultMessage": "Roles",\n    "description": "title of searchEntries.roles"\n  }\n}\n',
       ),
@@ -5135,7 +5282,7 @@ describe("PhraseWorkflow submission", () => {
     });
     phrase.jobStatus = "COMPLETED";
     expect((await workflow.reconcile())[0]?.phase).toBe("invalid-translation");
-    expect(repository.pullRequests[0]?.baseCommit).toBe("abc123");
+    expect(repository.pullRequests[0]?.baseCommit).toBe(sourceCommitSha);
   });
 
   it("fails a locale on a permanent repository error before creating its PR", async () => {
@@ -5156,7 +5303,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -5175,6 +5322,312 @@ describe("PhraseWorkflow submission", () => {
     expect(phrase.targetDownloadCalls).toBe(1);
   });
 
+  it.each(["abc123", "A".repeat(40), "refs/heads/main", ""])(
+    "rejects invalid source commit %j before a submission can write state or send a job",
+    async (sourceCommit) => {
+      const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
+      await expect(workflow.submit({ ...input, sourceCommit })).rejects.toThrow(
+        "Source commit must be a full lowercase 40-hex Git SHA",
+      );
+      expect(state.writes).toBe(0);
+      expect(phrase.createJobCalls).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "quarantines a forged PR owner key before mutations (copied source digest: %s)",
+    async (copyDigest) => {
+      const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...config,
+        targetLocales: [
+          { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
+        ],
+      };
+      phrase.expectedTargetLangs = ["de"];
+      phrase.jobParts = [{ uid: "job-de", targetLang: "de", workflowLevel: 1 }];
+      const victim = await workflow.submit(input);
+      await workflow.reconcile();
+      const victimBranch = repository.pullRequests[0]!.branch;
+      const victimHead = repository.branchHeads.get(victimBranch)!;
+
+      // The recorded PR is live in this repository, even if its batch is not in this state store.
+      const state = new MemoryStateStore();
+      const otherWorkflow = new PhraseWorkflow({
+        phrase,
+        state,
+        repository,
+        catalogAdapters: new CatalogAdapterRegistry(),
+      });
+      const otherSource = new TextEncoder().encode('{"greeting":{"defaultMessage":"Hi {name}"}}');
+      const otherCommit = "b".repeat(40);
+      repository.onReadFile = (_path, ref) => (ref === otherCommit ? otherSource : sourceBytes);
+      const other = await otherWorkflow.submit({
+        ...input,
+        sourceBytes: otherSource,
+        sourceCommit: otherCommit,
+      });
+      repository.onReadFile = undefined;
+      expect(other.key).not.toBe(victim.key);
+      const forged = state.records.get(other.key)!.record;
+      if (copyDigest) {
+        forged.sourceDigest = victim.sourceDigest;
+        forged.sourceCommit = victim.sourceCommit;
+      }
+      forged.locales.de = {
+        phase: "pr-created",
+        pullRequestUrl: "https://github.com/example/app/pull/42",
+        pullRequestBatchKey: victim.key,
+        pullRequestBranch: victimBranch,
+        toolingCommitSha: victimHead,
+      };
+      phrase.targetBytes = new TextEncoder().encode('{"greeting":"Hallo {name}"}');
+      const before = await state.readBatch(other.key);
+      const writes = state.writes;
+      const prReads = repository.pullRequestStateCalls;
+      const prBodies = new Map(repository.pullRequestBodies);
+      const prComments = [...repository.pullRequestComments];
+      const downloads = phrase.targetDownloadCalls;
+
+      expect(
+        await otherWorkflow.reconcile({ config: input.config, repository: input.repository }),
+      ).toEqual([
+        {
+          batchKey: other.key,
+          phase: "failed",
+          reason: expect.stringContaining(
+            copyDigest ? "key: does not match the submission identity" : "pullRequestBatchKey",
+          ),
+        },
+      ]);
+      expect(await state.readBatch(other.key)).toEqual(before);
+      expect(state.writes).toBe(writes);
+      expect(repository.pullRequestStateCalls).toBe(prReads);
+      expect(repository.branchHeads.get(victimBranch)).toBe(victimHead);
+      expect(repository.pullRequests).toHaveLength(1);
+      expect(repository.pullRequestBodies).toEqual(prBodies);
+      expect(repository.pullRequestComments).toEqual(prComments);
+      expect(repository.closePullRequestCalls).toEqual([]);
+      expect(phrase.targetDownloadCalls).toBe(downloads);
+    },
+  );
+
+  it("quarantines an edited batch identity even before any PR exists", async () => {
+    const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+    const batch = await workflow.submit(input);
+    state.records.get(batch.key)!.record.baseRef = "unrelated-base";
+    const before = await state.readBatch(batch.key);
+    const writes = state.writes;
+    const jobReads = phrase.getJobCalls.length;
+
+    expect(await workflow.reconcile()).toEqual([
+      {
+        batchKey: batch.key,
+        phase: "failed",
+        reason: "key: does not match the submission identity",
+      },
+    ]);
+    expect(await state.readBatch(batch.key)).toEqual(before);
+    expect(state.writes).toBe(writes);
+    expect(phrase.getJobCalls).toHaveLength(jobReads);
+    expect(repository.pullRequests).toEqual([]);
+  });
+
+  it("updates an existing non-FEO PR after renaming zh-Hans to zh-CN", async () => {
+    const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+    const target = {
+      phraseLocale: "zh_cn",
+      repositoryLocale: "zh-Hans",
+      outputPath: "locales/zh.json",
+    };
+    input.config = { ...config, targetLocales: [target] };
+    phrase.expectedTargetLangs = ["zh_cn"];
+    phrase.jobParts = [{ uid: "job-zh", targetLang: "zh_cn", workflowLevel: 1 }];
+    const batch = await workflow.submit(input);
+    expect(await workflow.reconcile()).toEqual([
+      expect.objectContaining({ phraseLocale: "zh_cn", phase: "pr-created" }),
+    ]);
+    const branch = repository.pullRequests[0]!.branch;
+    expect(branch).toMatch(/-zh-Hans$/);
+    const previousLocale = (await state.readBatch(batch.key))!.record.locales.zh_cn!;
+
+    const renamed = { ...input.config, targetLocales: [{ ...target, repositoryLocale: "zh-CN" }] };
+    expect((await workflow.submit({ ...input, config: renamed })).key).toBe(batch.key);
+    phrase.targetBytes = new TextEncoder().encode('{"greeting":"你好 {name}"}');
+    expect(await workflow.reconcile({ config: renamed, repository: input.repository })).toEqual([
+      expect.objectContaining({ batchKey: batch.key, phraseLocale: "zh_cn", phase: "pr-created" }),
+    ]);
+    expect(repository.pullRequests).toHaveLength(1);
+    expect(repository.commitCount(branch)).toBe(2);
+    expect((await state.readBatch(batch.key))!.record.locales.zh_cn).toMatchObject({
+      pullRequestUrl: previousLocale.pullRequestUrl,
+      pullRequestBranch: branch,
+    });
+  });
+
+  it.each([false, true])(
+    "quarantines swapped fr/de PRs before mutations (binding: %s)",
+    async (bindConfig) => {
+      const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      input.config = {
+        ...config,
+        targetLocales: [
+          ...config.targetLocales,
+          { phraseLocale: "de", repositoryLocale: "de", outputPath: "locales/de.json" },
+        ],
+      };
+      phrase.expectedTargetLangs = ["fr", "de"];
+      phrase.jobParts[1] = { uid: "job-de", targetLang: "de", workflowLevel: 1 };
+      phrase.targetBytesByJob.set(
+        "job-de",
+        new TextEncoder().encode('{"greeting":"Hallo {name}"}'),
+      );
+      const batch = await workflow.submit(input);
+      expect((await workflow.reconcile()).map(({ phase }) => phase)).toEqual([
+        "pr-created",
+        "pr-created",
+      ]);
+      const { record } = state.records.get(batch.key)!;
+      [record.locales.fr, record.locales.de] = [record.locales.de!, record.locales.fr!];
+      const before = structuredClone(state.records.get(batch.key));
+      const writes = state.writes;
+      const prReads = repository.pullRequestStateCalls;
+      const downloads = phrase.targetDownloadCalls;
+
+      expect(
+        await workflow.reconcile(
+          bindConfig ? { config: input.config, repository: input.repository } : {},
+        ),
+      ).toEqual([
+        {
+          batchKey: batch.key,
+          phase: "failed",
+          reason: expect.stringContaining("pullRequestBranch"),
+        },
+      ]);
+      expect(await state.readBatch(batch.key)).toEqual(before);
+      expect(state.writes).toBe(writes);
+      expect(repository.pullRequestStateCalls).toBe(prReads);
+      expect(phrase.targetDownloadCalls).toBe(downloads);
+    },
+  );
+
+  it.each(["other.json", undefined])(
+    "verifies the live Phrase filename %j against reconcile config without explicit pins",
+    async (filename) => {
+      const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      const batch = await workflow.submit(input);
+      expect(batch.jobs[0]?.filename).toBe(input.config.sourceCatalog.filename);
+      phrase.jobFilenamesByUid.set("job-fr", filename);
+      const before = await state.readBatch(batch.key);
+
+      expect(
+        await workflow.reconcile({ config: input.config, repository: input.repository }),
+      ).toEqual([
+        expect.objectContaining({
+          batchKey: batch.key,
+          phase: "failed",
+          reason: expect.stringContaining("source filename mismatch"),
+        }),
+      ]);
+      expect(await state.readBatch(batch.key)).toEqual(before);
+      expect(phrase.targetDownloadCalls).toBe(0);
+      expect(repository.pullRequests).toEqual([]);
+    },
+  );
+
+  it.each([false, undefined])(
+    "treats omitted and false generateSourceCatalog alike (stored: %s)",
+    async (storedFlag) => {
+      const template =
+        "kind: Template\nobjects:\n  - kind: Frontend\n    spec:\n      module:\n        defaultDocumentTitle: Home\n";
+      const workflowConfig: PhraseWorkflowConfig = {
+        ...config,
+        frontendTemplate: {
+          path: "deploy/frontend.yaml",
+          ...(storedFlag === undefined ? { generateSourceCatalog: false } : {}),
+        },
+      };
+      const { batch, state, workflow } = await makeFindingsScenario(
+        { "module.defaultDocumentTitle": { defaultMessage: "Home" } },
+        { "module.defaultDocumentTitle": "Accueil" },
+        workflowConfig,
+        template,
+      );
+      state.records.get(batch.key)!.record.config.frontendTemplate = {
+        path: "deploy/frontend.yaml",
+        ...(storedFlag === false ? { generateSourceCatalog: false } : {}),
+      };
+
+      expect(
+        await workflow.reconcile({ config: workflowConfig, repository: "example/app" }),
+      ).toEqual([expect.objectContaining({ batchKey: batch.key, phase: "pr-created" })]);
+    },
+  );
+
+  it.each(["locales", "jobs", "config", "phase", "uid"] as const)(
+    "quarantines malformed %s from a custom store and advances the healthy batch",
+    async (field) => {
+      const { state, phrase, workflow, input } = makeJapaneseWorkflowScenario();
+      const corrupt = await workflow.submit(input);
+      const healthy = await workflow.submit({ ...input, baseRef: "release" });
+      const stored = state.records.get(corrupt.key)!;
+      if (field === "phase") Object.assign(stored.record, { phase: "invalid" });
+      else if (field === "uid") stored.record.jobs[0]!.uid = "job-\uD800";
+      else Reflect.deleteProperty(stored.record, field);
+      const before = structuredClone(stored);
+
+      const results = await workflow.reconcile();
+
+      expect(results.filter(({ batchKey }) => batchKey === corrupt.key)).toEqual([
+        { batchKey: corrupt.key, phase: "failed", reason: expect.stringContaining(field) },
+      ]);
+      expect(results).toContainEqual(
+        expect.objectContaining({ batchKey: healthy.key, phase: "pr-created" }),
+      );
+      expect(await state.readBatch(corrupt.key)).toEqual(before);
+      expect(phrase.targetDownloadCalls).toBe(2);
+    },
+  );
+
+  it.each(["repository", "region", "outputPath", "frontendTemplate"] as const)(
+    "quarantines a batch with a mismatched %s before any delivery",
+    async (field) => {
+      const { state, phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
+      const batch = await workflow.submit(input);
+      const record = structuredClone(batch);
+      switch (field) {
+        case "repository":
+          record.repository = "example/other";
+          break;
+        case "region":
+          record.config.region = "eu";
+          break;
+        case "outputPath":
+          record.config.targetLocales[0]!.outputPath = ".github/workflows/x.yml";
+          break;
+        case "frontendTemplate":
+          record.config.frontendTemplate = { path: ".github/workflows/x.yml" };
+          break;
+      }
+      const mismatched = withDerivedKey(record);
+      state.records.delete(batch.key);
+      await state.createBatch(mismatched);
+      const before = await state.readBatch(mismatched.key);
+      const jobCalls = phrase.getJobCalls.length;
+
+      expect(
+        await workflow.reconcile({ config: input.config, repository: input.repository }),
+      ).toEqual([
+        { batchKey: mismatched.key, phase: "failed", reason: expect.stringContaining(field) },
+      ]);
+      expect(await state.readBatch(mismatched.key)).toEqual(before);
+      expect(phrase.getJobCalls).toHaveLength(jobCalls);
+      expect(phrase.targetDownloadCalls).toBe(0);
+      expect(repository.pullRequests).toEqual([]);
+    },
+  );
+
   it("reports a Phrase failure for one batch without blocking the others", async () => {
     const state = new MemoryStateStore();
     const phrase = new FakePhrase();
@@ -5188,7 +5641,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -5256,20 +5709,21 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       };
-      const terminal = await workflow.submit(input);
-      const pending = await workflow.submit({ ...input, baseRef: "release" });
-      const terminalStored = state.records.get(terminal.key)!;
-      const pendingStored = state.records.get(pending.key)!;
-      terminalStored.record.phase = terminalPhase;
-
-      for (const stored of [terminalStored, pendingStored]) {
-        if (pin === "project") stored.record.config.projectUid = "foreign-project";
-        else stored.record.config.sourceCatalog.filename = "foreign.json";
-      }
+      const foreignConfig = structuredClone(input.config);
+      if (pin === "project") foreignConfig.projectUid = "foreign-project";
+      else foreignConfig.sourceCatalog.filename = "foreign.json";
+      phrase.expectedFilename = foreignConfig.sourceCatalog.filename;
+      const terminal = await workflow.submit({ ...input, config: foreignConfig });
+      const pending = await workflow.submit({
+        ...input,
+        config: foreignConfig,
+        baseRef: "release",
+      });
+      state.records.get(terminal.key)!.record.phase = terminalPhase;
 
       const phraseEvents = [...phrase.events];
       const phraseJobCalls = [...phrase.getJobCalls];
@@ -5314,7 +5768,7 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       };
@@ -5337,11 +5791,7 @@ describe("PhraseWorkflow submission", () => {
 
       const rejected = results.find((result) => result.batchKey === forged.key);
       expect(rejected).toMatchObject({ batchKey: forged.key, phase: "failed" });
-      expect(rejected?.reason).toContain(
-        pin === "project"
-          ? 'project UID expected "project-uid", actual "foreign-project"'
-          : 'source filename expected "translation-template.json", actual "foreign.json"',
-      );
+      expect(rejected?.reason).toBe("key: does not match the submission identity");
       expect(results).toContainEqual(
         expect.objectContaining({ batchKey: healthy.key, phase: "pr-created" }),
       );
@@ -5371,7 +5821,7 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       };
@@ -5425,7 +5875,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -5507,7 +5957,7 @@ describe("PhraseWorkflow submission", () => {
     const submitted = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
       ...pins,
@@ -5539,8 +5989,7 @@ describe("PhraseWorkflow submission", () => {
       expect.objectContaining({
         batchKey: submitted.key,
         phase: "failed",
-        reason:
-          'Batch config mismatch: project UID expected "project-uid", actual "foreign-project"',
+        reason: "key: does not match the submission identity",
       }),
     ]);
     expect(repository.pullRequests).toHaveLength(0);
@@ -5566,7 +6015,7 @@ describe("PhraseWorkflow submission", () => {
     const submitted = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
       ...pins,
@@ -5595,9 +6044,7 @@ describe("PhraseWorkflow submission", () => {
       expect.objectContaining({
         batchKey: submitted.key,
         phase: "failed",
-        reason: expect.stringContaining(
-          'source filename expected "translation-template.json", actual "foreign.json"',
-        ),
+        reason: "key: does not match the submission identity",
       }),
     );
     expect(repository.branchHeads.get(branch!)).toBe(headBefore);
@@ -5644,7 +6091,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: localesConfig,
     };
@@ -5775,7 +6222,7 @@ describe("PhraseWorkflow submission", () => {
         const submitted = await workflow.submit({
           repository: "example/app",
           baseRef: "phrase-pilot",
-          sourceCommit: "abc123",
+          sourceCommit: sourceCommitSha,
           sourceBytes,
           config,
         });
@@ -6022,7 +6469,7 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config: retryConfig,
       };
@@ -6082,7 +6529,7 @@ describe("PhraseWorkflow submission", () => {
     });
     const input = {
       repository: "example/app",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -6141,7 +6588,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6165,7 +6612,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -6197,7 +6644,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     };
@@ -6250,7 +6697,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6281,7 +6728,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6314,7 +6761,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6355,7 +6802,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: exactSourceBytes,
       config,
     });
@@ -6384,7 +6831,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6413,7 +6860,7 @@ describe("PhraseWorkflow submission", () => {
     const batch = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6453,7 +6900,7 @@ describe("PhraseWorkflow submission", () => {
       const input = {
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       };
@@ -6503,7 +6950,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: {
         ...config,
@@ -6550,7 +6997,7 @@ describe("PhraseWorkflow submission", () => {
       const batch = await workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       });
@@ -6597,7 +7044,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6627,7 +7074,7 @@ describe("PhraseWorkflow submission", () => {
     const batch = await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6672,7 +7119,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes: source,
       config,
     });
@@ -6712,7 +7159,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6772,7 +7219,7 @@ describe("PhraseWorkflow submission", () => {
       await workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes,
         config,
       });
@@ -6787,30 +7234,38 @@ describe("PhraseWorkflow submission", () => {
     },
   );
 
+  it("rejects an unexpected Phrase targetLang without persisting the job", async () => {
+    const { phrase, state, workflow, input } = makeJapaneseWorkflowScenario();
+    phrase.jobParts.push({ uid: "job-de", targetLang: "de", workflowLevel: 1 });
+
+    await expect(workflow.submit(input)).rejects.toThrow('unexpected targetLang: "de"');
+    const [stored] = await state.listBatches();
+    expect(stored?.record).toMatchObject({ phase: "unknown", jobs: [] });
+    expect(stored?.record.importAsyncRequestId).toBeUndefined();
+    expect(phrase.asyncRequestIds).toEqual([]);
+    expect(await workflow.reconcile()).toEqual([]);
+  });
+
   it("fails safely when Phrase omits a requested target locale job", async () => {
-    const state = new MemoryStateStore();
-    const phrase = new FakePhrase();
+    const { phrase, repository, workflow, input } = makeJapaneseWorkflowScenario();
     phrase.jobParts = [{ uid: "job-ja", targetLang: "ja", workflowLevel: 1 }];
-    const workflow = new PhraseWorkflow({
-      phrase,
-      state,
-      repository: new FakeRepository(),
-      catalogAdapters: new CatalogAdapterRegistry(),
-    });
-    await workflow.submit({
-      repository: "example/app",
-      baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
-      sourceBytes,
-      config,
-    });
-    phrase.jobStatus = "COMPLETED";
+    await workflow.submit(input);
 
-    const results = await workflow.reconcile();
+    const results = await workflow.reconcile({
+      config: input.config,
+      repository: input.repository,
+    });
 
-    expect(results[0]?.phase).toBe("failed");
-    expect(results[0]?.reason).toMatch(/no job part for this target locale/);
-    expect(phrase.targetDownloadCalls).toBe(0);
+    expect(results).toEqual([
+      expect.objectContaining({
+        phraseLocale: "fr",
+        phase: "failed",
+        reason: expect.stringContaining("no job part for this target locale"),
+      }),
+      expect.objectContaining({ phraseLocale: "ja", phase: "pr-created" }),
+    ]);
+    expect(phrase.targetDownloadJobUids).toEqual(["job-ja"]);
+    expect(repository.pullRequests.map(({ path }) => path)).toEqual(["locales/ja.json"]);
   });
 
   it("fails safely when Phrase returns multiple job parts at the final workflow step", async () => {
@@ -6830,7 +7285,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6855,7 +7310,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6893,7 +7348,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: allLocalesConfig,
     });
@@ -6931,7 +7386,7 @@ describe("PhraseWorkflow submission", () => {
     const input = {
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config: {
         ...config,
@@ -6978,7 +7433,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -6999,7 +7454,7 @@ describe("PhraseWorkflow submission", () => {
     const repository = new FakeRepository();
     const changedSource = new TextEncoder().encode('{"greeting":{"defaultMessage":"Updated"}}');
     repository.onReadFile = (_path, ref, call) => {
-      if (ref === "abc123") return sourceBytes;
+      if (ref === sourceCommitSha) return sourceBytes;
       return call >= 4 ? changedSource : sourceBytes;
     };
     const workflow = new PhraseWorkflow({
@@ -7011,7 +7466,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -7038,7 +7493,7 @@ describe("PhraseWorkflow submission", () => {
     );
     repository.baseCommit = oldBaseCommit;
     repository.onReadFile = (_path, ref) => {
-      if (ref === "abc123" || ref === oldBaseCommit) return sourceBytes;
+      if (ref === sourceCommitSha || ref === oldBaseCommit) return sourceBytes;
       if (ref === newBaseCommit) return changedSource;
       return null;
     };
@@ -7054,7 +7509,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -7077,7 +7532,9 @@ describe("PhraseWorkflow submission", () => {
     const newBaseCommit = "base-after-download";
     repository.baseCommit = oldBaseCommit;
     repository.onReadFile = (_path, ref) =>
-      ref === "abc123" || ref === oldBaseCommit || ref === newBaseCommit ? sourceBytes : null;
+      ref === sourceCommitSha || ref === oldBaseCommit || ref === newBaseCommit
+        ? sourceBytes
+        : null;
     phrase.onDownloadTargetFile = () => {
       repository.baseCommit = newBaseCommit;
     };
@@ -7090,7 +7547,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -7143,7 +7600,7 @@ describe("PhraseWorkflow submission", () => {
       await workflow.submit({
         repository: "example/app",
         baseRef: "phrase-pilot",
-        sourceCommit: "abc123",
+        sourceCommit: sourceCommitSha,
         sourceBytes: source,
         config: {
           ...config,
@@ -7184,7 +7641,7 @@ describe("PhraseWorkflow submission", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       sourceBytes,
       config,
     });
@@ -7199,7 +7656,7 @@ describe("PhraseWorkflow submission", () => {
     expect(results[0]?.phase).toBe("pr-created");
     expect(stored?.record.phase).toBe("ready");
     expect(phrase.targetDownloadCalls).toBe(1);
-    expect(repository.pullRequests[0]?.baseCommit).toBe("abc123");
+    expect(repository.pullRequests[0]?.baseCommit).toBe(sourceCommitSha);
   });
 });
 
@@ -7225,7 +7682,7 @@ describe("new locale PR assignees", () => {
       jobStatus: "COMPLETED",
       projectUid: "project-uid",
       region: "us",
-      sourceCommit: "abc123",
+      sourceCommit: sourceCommitSha,
       createdAt: scenario.batch.createdAt,
       validationErrorCount: 1,
       validationWarningCount: 0,
@@ -7262,7 +7719,7 @@ describe("new locale PR assignees", () => {
 
     expect(result?.phase).toBe("pr-created");
     expect(scenario.repository.sourceAuthorRequests).toEqual([
-      { path: "locales/translation-template.json", headCommit: "abc123" },
+      { path: "locales/translation-template.json", headCommit: sourceCommitSha },
     ]);
     expect(scenario.repository.assigneeRequests).toEqual([
       {
@@ -7370,7 +7827,7 @@ describe("new locale PR assignees", () => {
     if (!current) throw new Error("Expected the current Phrase batch");
     const currentRecord = {
       ...current.record,
-      sourceCommit: "current-source",
+      sourceCommit: "cccccccccccccccccccccccccccccccccccccccc",
       createdAt: "2026-10-20T00:00:00.000Z",
     };
     scenario.state.records.set(currentRecord.key, {
@@ -7378,20 +7835,24 @@ describe("new locale PR assignees", () => {
       revision: current.revision,
     });
     const previousRecord = (
-      key: string,
+      source: string,
       sourceCommit: string,
       createdAt: string,
       overrides: Partial<PhraseBatchRecord> = {},
-    ): PhraseBatchRecord => ({
-      ...currentRecord,
-      key,
-      phase: "completed",
-      sourceCommit,
-      createdAt,
-      jobs: [],
-      locales: {},
-      ...overrides,
-    });
+    ): PhraseBatchRecord =>
+      withDerivedKey<PhraseBatchRecord>({
+        ...currentRecord,
+        sourceDigest: createHash("sha256").update(source).digest("hex"),
+        phase: "completed",
+        sourceCommit:
+          sourceCommit === currentRecord.sourceCommit
+            ? sourceCommit
+            : createHash("sha1").update(sourceCommit).digest("hex"),
+        createdAt,
+        jobs: [],
+        locales: {},
+        ...overrides,
+      });
     const unrelatedProject = previousRecord(
       "wrong-project",
       "wrong-project",
@@ -7414,7 +7875,11 @@ describe("new locale PR assignees", () => {
     const candidates = [
       previousRecord("older-match", "older-source", "2026-10-17T00:00:00Z"),
       previousRecord("latest-match", "latest-source", "2026-10-18T00:00:00Z"),
-      previousRecord("same-source", "current-source", "2026-10-19T23:00:00Z"),
+      previousRecord(
+        "same-source",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        "2026-10-19T23:00:00Z",
+      ),
       previousRecord("wrong-repository", "wrong-repository", "2026-10-19T22:00:00Z", {
         repository: "other/app",
       }),
@@ -7429,8 +7894,8 @@ describe("new locale PR assignees", () => {
 
     expect(scenario.repository.sourceAuthorRequests[0]).toEqual({
       path: "locales/translation-template.json",
-      headCommit: "current-source",
-      baseCommit: "latest-source",
+      headCommit: "cccccccccccccccccccccccccccccccccccccccc",
+      baseCommit: createHash("sha1").update("latest-source").digest("hex"),
     });
   });
 });
@@ -7450,7 +7915,7 @@ describe("PhraseWorkflow submit outcome", () => {
 });
 
 interface SupersededBatchFixtureOptions {
-  key: string;
+  sourceDigest: string;
   pullRequestUrl: string;
   createdAt: string;
   sourceCommit?: string;
@@ -7467,30 +7932,29 @@ function makeSupersededBatchFixture(
   current: PhraseBatchRecord,
   options: SupersededBatchFixtureOptions,
 ): PhraseBatchRecord {
-  const record = structuredClone(current);
-  const toolingCommitSha = options.toolingCommitSha ?? "owned-" + options.key.slice(0, 8);
-  record.key = options.key;
-  record.phase = options.phase ?? "superseded";
-  record.sourceCommit = options.sourceCommit ?? "old-" + options.key.slice(0, 8);
-  record.sourceDigest = "c".repeat(64);
-  record.createdAt = options.createdAt;
-  record.repository = options.repository ?? current.repository;
-  record.baseRef = options.baseRef ?? current.baseRef;
-  record.config = {
-    ...record.config,
+  const fixture = structuredClone(current);
+  const toolingCommitSha = options.toolingCommitSha ?? "0" + options.sourceDigest.slice(0, 39);
+  fixture.phase = options.phase ?? "superseded";
+  fixture.sourceCommit = options.sourceCommit ?? "1" + options.sourceDigest.slice(0, 39);
+  fixture.sourceDigest = options.sourceDigest;
+  fixture.createdAt = options.createdAt;
+  fixture.repository = options.repository ?? current.repository;
+  fixture.baseRef = options.baseRef ?? current.baseRef;
+  fixture.config = {
+    ...fixture.config,
     ...(options.projectUid ? { projectUid: options.projectUid } : {}),
     sourceCatalog: {
-      ...record.config.sourceCatalog,
+      ...fixture.config.sourceCatalog,
       ...(options.sourceFilename ? { filename: options.sourceFilename } : {}),
     },
   };
+  const record = withDerivedKey(fixture);
   record.locales = {
     ...record.locales,
     fr: {
       phase: "pr-created",
       pullRequestUrl: options.pullRequestUrl,
-      pullRequestBranch: "i18n/phrase-" + options.key.slice(0, 16) + "-fr",
-      pullRequestBatchKey: options.key,
+      pullRequestBranch: `i18n/phrase-${record.key.slice(0, 16)}-fr`,
       toolingCommitSha,
       toolingCommitShas: [toolingCommitSha],
       ...options.locale,
@@ -7529,7 +7993,7 @@ async function makeSupersededPullRequestScenario() {
   const batch = await workflow.submit({
     repository: "example/app",
     baseRef: "phrase-pilot",
-    sourceCommit: "1234567abcdef0123456789",
+    sourceCommit: "1234567" + "a".repeat(33),
     sourceBytes,
     config,
   });
@@ -7561,9 +8025,11 @@ describe("superseded locale pull requests", () => {
     const locale = first.locales.fr!;
     const branch = locale.pullRequestBranch!;
     const anchor = locale.toolingCommitSha!;
-    const child = structuredClone(first);
-    child.key = "e".repeat(64);
-    child.retryParentBatchKey = first.key;
+    const child = withDerivedKey({
+      ...structuredClone(first),
+      attempt: (first.attempt ?? 0) + 1,
+      retryParentBatchKey: first.key,
+    });
     await state.createBatch(child);
     const originalBytes = repository.branchFiles.get(branch)!.get("locales/fr.json")!;
     repository.branchHeads.set(branch, "reviewer-head");
@@ -7571,6 +8037,7 @@ describe("superseded locale pull requests", () => {
     phrase.targetBytes = new TextEncoder().encode('{"greeting":{"defaultMessage":"Salut {name}"}}');
 
     // Exercise the real GitHub ownership guard and callback, not a manually set flag.
+    const refreshedHead = "b".repeat(40);
     let pendingBytes = originalBytes;
     const github = new GitHubPhraseRepository({
       repository: "example/app",
@@ -7606,20 +8073,27 @@ describe("superseded locale pull requests", () => {
         if (path.endsWith("/git/trees")) return json({ sha: "new-tree" });
         if (path.endsWith("/git/commits")) {
           expect(JSON.parse(String(init?.body)).parents).toEqual(["reviewer-head"]);
-          return json({ sha: "refreshed-head" });
+          return json({ sha: refreshedHead });
         }
         if (path.includes("/git/ref/heads/"))
           return json({ object: { sha: repository.branchHeads.get(branch) } });
         if (path.includes("/git/refs/heads/")) {
-          expect(JSON.parse(String(init?.body))).toEqual({ sha: "refreshed-head", force: false });
-          repository.branchHeads.set(branch, "refreshed-head");
+          expect(JSON.parse(String(init?.body))).toEqual({ sha: refreshedHead, force: false });
+          repository.branchHeads.set(branch, refreshedHead);
           repository.branchFiles.get(branch)!.set("locales/fr.json", pendingBytes);
           return json({});
         }
         if (path.includes("/pulls/")) {
           return json(
             method === "GET"
-              ? { state: "open", head: { sha: repository.branchHeads.get(branch) } }
+              ? {
+                  state: "open",
+                  head: {
+                    sha: repository.branchHeads.get(branch),
+                    ref: branch,
+                    repo: { full_name: "example/app" },
+                  },
+                }
               : {},
           );
         }
@@ -7672,7 +8146,7 @@ describe("superseded locale pull requests", () => {
     await workflow.submit({
       repository: "example/app",
       baseRef: "phrase-pilot",
-      sourceCommit: "replacement-source",
+      sourceCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       sourceBytes: replacementSource,
       config,
     });
@@ -7699,7 +8173,7 @@ describe("superseded locale pull requests", () => {
   it("retries replacement notices for protected PRs without ever auto-closing them", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "f".repeat(64),
+      sourceDigest: "f".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/19",
       createdAt: "2026-10-20T10:00:00.000Z",
       locale: { pullRequestSupersededReviewerCommits: true },
@@ -7736,7 +8210,7 @@ describe("superseded locale pull requests", () => {
   it("closes a tooling-owned superseded PR after posting the exact replacement notice", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "a".repeat(64),
+      sourceDigest: "a".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/19",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -7775,7 +8249,7 @@ describe("superseded locale pull requests", () => {
   it("replaces the open PR of an earlier, still-ready batch once serialized source advances", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "e".repeat(64),
+      sourceDigest: "e".repeat(64),
       phase: "ready",
       pullRequestUrl: "https://github.com/example/app/pull/23",
       createdAt: "2026-10-20T10:00:00.000Z",
@@ -7795,7 +8269,7 @@ describe("superseded locale pull requests", () => {
   it("leaves a reviewer-owned superseded PR open and saves a one-time notice flag", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "b".repeat(64),
+      sourceDigest: "b".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/21",
       createdAt: "2026-10-20T10:00:00.000Z",
       headSha: "reviewer-commit",
@@ -7832,7 +8306,7 @@ describe("superseded locale pull requests", () => {
     async (state) => {
       const scenario = await makeSupersededPullRequestScenario();
       const old = await seedSupersededBatchFixture(scenario, {
-        key: state === "merged" ? "c".repeat(64) : "d".repeat(64),
+        sourceDigest: state === "merged" ? "c".repeat(64) : "d".repeat(64),
         pullRequestUrl:
           state === "merged"
             ? "https://github.com/example/app/pull/22"
@@ -7860,14 +8334,14 @@ describe("superseded locale pull requests", () => {
   it("does not touch retry or other non-superseded batches", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const completed = await seedSupersededBatchFixture(scenario, {
-      key: "e".repeat(64),
+      sourceDigest: "e".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/24",
       createdAt: "2026-10-20T09:00:00.000Z",
       phase: "completed",
       locale: { pullRequestFinalized: true },
     });
     const retry = await seedSupersededBatchFixture(scenario, {
-      key: "f".repeat(64),
+      sourceDigest: "f".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/25",
       createdAt: "2026-10-20T09:30:00.000Z",
       phase: "failed",
@@ -7878,7 +8352,7 @@ describe("superseded locale pull requests", () => {
       },
     });
     const delegated = await seedSupersededBatchFixture(scenario, {
-      key: "1".repeat(64),
+      sourceDigest: "1".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/26",
       createdAt: "2026-10-20T09:45:00.000Z",
       locale: { pullRequestReexportDelegated: true },
@@ -7910,7 +8384,7 @@ describe("superseded locale pull requests", () => {
   ] as const)("ignores a superseded batch with a different %s", async (_scope, override) => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "2".repeat(64),
+      sourceDigest: "2".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/27",
       createdAt: "2026-10-20T10:00:00.000Z",
       ...override,
@@ -7932,7 +8406,7 @@ describe("superseded locale pull requests", () => {
   it("keeps the new PR and locale phases when closing fails, then retries in the pre-pass", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "3".repeat(64),
+      sourceDigest: "3".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/28",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -7974,22 +8448,23 @@ describe("superseded locale pull requests", () => {
   it("handles two superseded predecessors newest first", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const older = await seedSupersededBatchFixture(scenario, {
-      key: "4".repeat(64),
+      sourceDigest: "4".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/34",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
     const newer = await seedSupersededBatchFixture(scenario, {
-      key: "5".repeat(64),
+      sourceDigest: "5".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/35",
       createdAt: "2026-10-20T11:00:00.000Z",
     });
 
     await scenario.workflow.reconcile();
 
-    expect(scenario.repository.pullRequestStateRequests).toEqual([
-      newer.locales.fr!.pullRequestUrl,
-      older.locales.fr!.pullRequestUrl,
-    ]);
+    expect(
+      scenario.repository.pullRequestStateRequests.filter(
+        (url) => url !== "https://github.com/example/app/pull/42",
+      ),
+    ).toEqual([newer.locales.fr!.pullRequestUrl, older.locales.fr!.pullRequestUrl]);
     expect(scenario.repository.closePullRequestCalls).toEqual([
       newer.locales.fr!.pullRequestUrl,
       older.locales.fr!.pullRequestUrl,
@@ -8003,7 +8478,7 @@ describe("superseded locale pull requests", () => {
     for (let index = 0; index < 6; index += 1) {
       predecessors.push(
         await seedSupersededBatchFixture(scenario, {
-          key: String(index + 4).repeat(64),
+          sourceDigest: String(index + 4).repeat(64),
           pullRequestUrl: "https://github.com/example/app/pull/" + String(30 + index),
           createdAt: "2026-10-20T" + String(6 + index).padStart(2, "0") + ":00:00.000Z",
         }),
@@ -8016,7 +8491,11 @@ describe("superseded locale pull requests", () => {
       .slice(1)
       .reverse()
       .map((record) => record.locales.fr!.pullRequestUrl);
-    expect(scenario.repository.pullRequestStateRequests.slice(0, 5)).toEqual(expected);
+    expect(
+      scenario.repository.pullRequestStateRequests.filter(
+        (url) => url !== "https://github.com/example/app/pull/42",
+      ),
+    ).toEqual(expected);
     expect(scenario.repository.closePullRequestCalls).toEqual(expected);
     expect(scenario.repository.pullRequestStateRequests).not.toContain(
       predecessors[0]?.locales.fr?.pullRequestUrl,
@@ -8026,7 +8505,7 @@ describe("superseded locale pull requests", () => {
   it("recovers after close succeeds but the finalized state write fails without reposting", async () => {
     const scenario = await makeSupersededPullRequestScenario();
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "9".repeat(64),
+      sourceDigest: "9".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/39",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8117,7 +8596,7 @@ describe("superseded locale pull requests with different translations", () => {
     scenario: Awaited<ReturnType<typeof makeSupersededPullRequestScenario>>,
   ) {
     const old = await seedSupersededBatchFixture(scenario, {
-      key: "d".repeat(64),
+      sourceDigest: "d".repeat(64),
       pullRequestUrl: "https://github.com/example/app/pull/51",
       createdAt: "2026-10-20T10:00:00.000Z",
     });
@@ -8207,7 +8686,7 @@ describe("superseded locale pull requests with different translations", () => {
     const predecessors = [];
     for (let index = 0; index < 6; index += 1) {
       const record = await seedSupersededBatchFixture(scenario, {
-        key: String(index + 4).repeat(64),
+        sourceDigest: String(index + 4).repeat(64),
         pullRequestUrl: "https://github.com/example/app/pull/" + String(30 + index),
         createdAt: "2026-10-20T" + String(6 + index).padStart(2, "0") + ":00:00.000Z",
       });
