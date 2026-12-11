@@ -2393,7 +2393,7 @@ objects:
 
     expect(exitCode).toBe(1);
     expect(errors[0]).toContain(
-      'TMS commands load only built-in catalog adapters (formatjs-json, icu-json, openapi-problem-details); "wrapped-json" is a custom adapter',
+      'TMS commands load only built-in catalog adapters (formatjs-json, icu-json, java-properties, openapi-problem-details); "wrapped-json" is a custom adapter',
     );
     expect(calls).toEqual([]);
     await expect(readFile(join(projectRoot, "adapter-loaded.marker"))).rejects.toMatchObject({

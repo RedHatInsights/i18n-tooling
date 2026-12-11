@@ -142,6 +142,80 @@ describe("Catalog adapters", () => {
     expect(read).toThrowError(/icu-json message "greeting" has invalid ICU syntax/);
   });
 
+  it("round-trips Java .properties with UTF-8 accents and named placeholders", () => {
+    const source = [
+      "# Managed file",
+      "integrationDisabledTitle=Intégration désactivée",
+      "integrationDisabledHttp4xx=L'intégration {integrationLink} a répondu {statusCode}.",
+      "",
+      "integrationsButtonLabel=Integrations",
+    ].join("\n");
+    const context = { locale: "fr", role: "target" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    const document = adapter.parseDocument!(source, context);
+    const catalog = adapter.read(document, context);
+
+    expect(catalog.messages.integrationDisabledTitle?.pattern).toBe("Intégration désactivée");
+    expect(catalog.messages.integrationDisabledHttp4xx?.pattern).toBe(
+      "L'intégration {integrationLink} a répondu {statusCode}.",
+    );
+
+    const serialized = adapter.serializeDocument!(adapter.write(catalog, context), context);
+    expect(adapter.parseDocument!(serialized, context)).toEqual(document);
+    expect(serialized).toContain("integrationDisabledTitle=Intégration désactivée");
+  });
+
+  it("parses comments, colon separators, continuation lines, and escapes", () => {
+    const source = [
+      "! comment",
+      "# another comment",
+      "greeting : Hello {name}",
+      "multiLine=first \\",
+      "second",
+      "withEquals=a\\=b",
+    ].join("\n");
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    const document = adapter.parseDocument!(source, context) as Record<string, string>;
+
+    expect(document.greeting).toBe("Hello {name}");
+    expect(document.multiLine).toBe("first second");
+    expect(document.withEquals).toBe("a=b");
+  });
+
+  it("validates ICU syntax in Java .properties values", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+    const read = () => adapter.read({ greeting: "Hello {name" }, context);
+
+    expect(read).toThrowError(CatalogFormatError);
+    expect(read).toThrowError(/java-properties message "greeting" has invalid ICU syntax/);
+  });
+
+  it("rejects empty message IDs in Java .properties catalogs", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.read({ "": "Hello" }, context)).toThrowError(CatalogFormatError);
+  });
+
+  it("converts Java .properties to keyed ICU JSON through the adapter seam", () => {
+    const registry = new CatalogAdapterRegistry();
+    const context = { locale: "en", role: "source" as const, options: {} };
+
+    const converted = convertCatalog(
+      { greeting: "Hello {name}" },
+      registry.get("java-properties"),
+      registry.get("icu-json"),
+      context,
+      context,
+    );
+
+    expect(converted).toEqual({ greeting: "Hello {name}" });
+  });
+
   it("extracts Problem Details codes and ICU messages from OpenAPI YAML", async () => {
     const source = await readFile(
       new URL("./fixtures/openapi-i18n/problem-details.yaml", import.meta.url),
