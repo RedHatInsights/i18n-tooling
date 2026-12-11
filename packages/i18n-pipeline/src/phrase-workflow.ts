@@ -64,13 +64,20 @@ export interface PhraseWorkflowConfig {
 }
 
 /**
- * Batch lifecycle. `failed` and `superseded` are terminal; `completed` records have no open
- * locale PRs. A legacy completed record with an open PR is reopened during reconciliation.
+ * Batch lifecycle. `failed`, `superseded`, and `cancelled` stop active reconciliation.
+ * `completed` records have no open locale PRs; legacy records with open PRs are reopened.
  * Empty `creating` and `unknown` records can be repaired in a trusted Phrase project and
  * filename scope; unknown records with saved job parts need manual recovery.
  */
 export type PhraseBatchPhase =
-  "creating" | "unknown" | "importing" | "ready" | "completed" | "failed" | "superseded";
+  | "creating"
+  | "unknown"
+  | "importing"
+  | "ready"
+  | "completed"
+  | "failed"
+  | "superseded"
+  | "cancelled";
 /** `validation-failed` is retained for state written before draft-PR delivery. */
 export type PhraseLocalePhase =
   "pending" | "exporting" | "failed" | "validation-failed" | "pr-created";
@@ -351,6 +358,7 @@ export interface PhraseReconcileResult {
   phraseLocale?: string;
   /**
    * `retrying` means a transient failure; the next reconcile run tries again.
+   * `cancelled` means all final jobs were cancelled and the batch was retired.
    * `invalid-translation` means a locale PR was delivered with translation validation errors.
    * `pr-paused` means reviewer commits prevent automation from updating an open locale PR.
    */
@@ -359,6 +367,7 @@ export interface PhraseReconcileResult {
     | "retrying"
     | "failed"
     | "superseded"
+    | "cancelled"
     | "pr-created"
     | "invalid-translation"
     | "pr-paused";
@@ -495,12 +504,15 @@ const DELIVERY_FINAL_LOCALE_PHASES: ReadonlySet<PhraseLocalePhase> = new Set([
   "pr-created",
   "failed",
 ]);
-const FAILED_JOB_STATUSES = new Set(["CANCELLED", "CANCELED", "DECLINED", "REJECTED"]);
+const FAILED_JOB_STATUSES = new Set(["DECLINED", "REJECTED"]);
+const CANCELLED_BATCH_REASON =
+  "All final-step Phrase jobs were cancelled; the next sync submits the latest source";
 
 type LocaleReadiness =
   | { phase: "ready"; finalJob: PhraseJobPart }
   | { phase: "pending" }
-  | { phase: "failed"; reason: string };
+  | { phase: "failed"; reason: string }
+  | { phase: "cancelled"; reason: string };
 
 interface ImportJobPartObservation {
   requestedJob: PhraseJobPart;
@@ -1386,10 +1398,26 @@ function assessReadiness(jobs: PhraseJobPart[]): LocaleReadiness {
   if (finalJob.importStatus?.status === "ERROR") {
     return { phase: "failed", reason: `Phrase import failed for job ${finalJob.uid}` };
   }
+  if (finalJob.status === "CANCELLED") {
+    return { phase: "cancelled", reason: `Final Phrase job ended with status ${finalJob.status}` };
+  }
   if (FAILED_JOB_STATUSES.has(finalJob.status ?? "")) {
     return { phase: "failed", reason: `Final Phrase job ended with status ${finalJob.status}` };
   }
   return finalJob.status === "COMPLETED" ? { phase: "ready", finalJob } : { phase: "pending" };
+}
+
+function allFinalJobsCancelled(
+  record: PhraseBatchRecord,
+  readinessForLocale: (phraseLocale: string) => LocaleReadiness | undefined,
+): boolean {
+  return (
+    record.config.targetLocales.length > 0 &&
+    !Object.values(record.locales).some((locale) => locale.phase === "pr-created") &&
+    record.config.targetLocales.every(
+      ({ phraseLocale }) => readinessForLocale(phraseLocale)?.phase === "cancelled",
+    )
+  );
 }
 
 function finalWorkflowJobs(jobs: readonly PhraseJobPart[]): PhraseJobPart[] {
@@ -1579,11 +1607,11 @@ export class PhraseWorkflow {
             gate.reservation,
           );
         }
-        if (isNoPhraseJobCreatedVoid(existing.record)) {
-          previousFailedBatch = existing.record;
-          continue;
-        }
-        if (input.retryFailed && hasRetryableFailures(existing.record)) {
+        if (
+          existing.record.phase === "cancelled" ||
+          isNoPhraseJobCreatedVoid(existing.record) ||
+          (input.retryFailed && hasRetryableFailures(existing.record))
+        ) {
           previousFailedBatch = existing.record;
           continue;
         }
@@ -1657,6 +1685,7 @@ export class PhraseWorkflow {
           record.config.sourceCatalog.path === input.config.sourceCatalog.path &&
           // Earlier releases superseded batches on source change and cancelled their jobs.
           record.phase !== "superseded" &&
+          record.phase !== "cancelled" &&
           record.phase !== "completed" &&
           !hasNoPhraseWork(record),
       )
@@ -1678,6 +1707,7 @@ export class PhraseWorkflow {
       reason: string,
       blockingJobs: PhraseJobPart[],
     ): PhraseSubmitDeferral => ({ kind, reason, sourceCommit: input.sourceCommit, blockingJobs });
+    if (record.phase === "cancelled") return undefined;
     const batch = `batch ${record.key.slice(0, 12)}`;
     if (record.phase === "creating" || record.phase === "unknown") {
       return record.jobs.length
@@ -1699,6 +1729,7 @@ export class PhraseWorkflow {
     const pending: string[] = [];
     const failed: string[] = [];
     const blockingJobs: PhraseJobPart[] = [];
+    const readinessByLocale = new Map<string, LocaleReadiness>();
     for (const target of record.config.targetLocales) {
       const locale = target.phraseLocale;
       const targetJobs = record.jobs.filter((job) => job.targetLang === locale);
@@ -1728,9 +1759,13 @@ export class PhraseWorkflow {
         }
         continue;
       }
+      readinessByLocale.set(locale, readiness);
       if (readiness.phase === "pending") pending.push(locale);
-      else if (readiness.phase === "failed") failed.push(`${locale}: ${readiness.reason}`);
+      else if (readiness.phase === "failed" || readiness.phase === "cancelled") {
+        failed.push(`${locale}: ${readiness.reason}`);
+      }
     }
+    if (allFinalJobsCancelled(record, (locale) => readinessByLocale.get(locale))) return undefined;
     if (pending.length) {
       return defer(
         "in-progress",
@@ -1949,7 +1984,7 @@ export class PhraseWorkflow {
       const cached = context.storedBatches.get(stored.record.key);
       if (!cached || rejectedBatchKeys.has(cached.record.key)) continue;
       const { record } = cached;
-      if (record.phase === "superseded") continue;
+      if (record.phase === "superseded" || record.phase === "cancelled") continue;
       if (hasPhrasePins(context.pins)) {
         try {
           assertExpectedBatchConfig(record, context.pins);
@@ -2995,7 +3030,7 @@ export class PhraseWorkflow {
         record.key,
       );
     }
-    if (record.phase === "completed") return record;
+    if (record.phase === "completed" || record.phase === "cancelled") return record;
 
     let verifiedJobs: PhraseJobPart[] | undefined;
     const configChanged = stableJson(record.config) !== stableJson(config);
@@ -3082,12 +3117,12 @@ export class PhraseWorkflow {
     }
     const retryableImportFailures =
       record.phase === "importing" ? new Map<string, unknown>() : new Map(jobVerificationFailures);
+    const previouslyFailedLocales = new Set(
+      Object.entries(record.locales)
+        .filter(([, locale]) => locale.phase === "failed")
+        .map(([phraseLocale]) => phraseLocale),
+    );
     if (record.phase === "importing") {
-      const failedBeforeImport = new Set(
-        Object.entries(record.locales)
-          .filter(([, locale]) => locale.phase === "failed")
-          .map(([phraseLocale]) => phraseLocale),
-      );
       try {
         ({ record, revision } = await this.finishImport(record, revision, {
           pins,
@@ -3112,7 +3147,7 @@ export class PhraseWorkflow {
         const locale = record.locales[target.phraseLocale];
         if (
           locale?.phase === "failed" &&
-          !failedBeforeImport.has(target.phraseLocale) &&
+          !previouslyFailedLocales.has(target.phraseLocale) &&
           locale.failureReason
         ) {
           results.push({
@@ -3182,6 +3217,67 @@ export class PhraseWorkflow {
       }
     }
 
+    const targetsToReconcile = record.config.targetLocales.filter((target) => {
+      const locale = record.locales[target.phraseLocale];
+      if (locale?.phase === "pr-created") {
+        return (
+          pullRequestStates.get(target.phraseLocale)?.state === "open" &&
+          !locale.pullRequestReexportDelegated &&
+          Boolean(locale.pullRequestUrl) &&
+          context.pullRequestOwners.get(locale.pullRequestUrl!) === record.key &&
+          !context.exportedPullRequestUrls.has(locale.pullRequestUrl!)
+        );
+      }
+      return locale?.phase !== "failed";
+    });
+    const readiness = new Map<string, LocaleReadiness>();
+    const jobRefreshFailures = new Map<string, unknown>(retryableImportFailures);
+    const refreshedJobs: PhraseJobPart[] = [];
+    for (const target of targetsToReconcile) {
+      if (jobRefreshFailures.has(target.phraseLocale)) continue;
+      const targetJobs = (pinnedJobs ?? record.jobs).filter(
+        (job) => job.targetLang === target.phraseLocale,
+      );
+      if (!targetJobs.length) {
+        readiness.set(target.phraseLocale, {
+          phase: "failed",
+          reason: "Phrase returned no job part for this target locale",
+        });
+        continue;
+      }
+      try {
+        const jobs = pinnedJobs
+          ? targetJobs
+          : await Promise.all(targetJobs.map((job) => this.getImportJob(record, job, pins)));
+        assertRefreshedJobs(jobs, targetJobs, pins.expectedSourceFilename);
+        refreshedJobs.push(...jobs);
+        readiness.set(target.phraseLocale, assessReadiness(jobs));
+      } catch (error) {
+        if (error instanceof PhrasePinMismatchError) throw error;
+        jobRefreshFailures.set(target.phraseLocale, error);
+      }
+    }
+    const refreshedByUid = new Map(refreshedJobs.map((job) => [job.uid, job]));
+    const jobs = record.jobs.map((job) => refreshedByUid.get(job.uid) ?? job);
+    // Retirement needs no source snapshot. Check before source/template validation can
+    // supersede the batch, which would let a same-source submit revive it.
+    if (
+      RECONCILABLE_PHASES.has(record.phase) &&
+      allFinalJobsCancelled(record, (locale) => {
+        if (jobRefreshFailures.has(locale) || jobVerificationFailures.has(locale)) return;
+        if (!previouslyFailedLocales.has(locale)) return readiness.get(locale);
+        // Failed locales are not polled again; use pinned observations if available.
+        return assessReadiness(
+          (pinnedJobs ?? record.jobs).filter((job) => job.targetLang === locale),
+        );
+      })
+    ) {
+      record.jobs = jobs;
+      await this.closeBatch(record, revision, "cancelled", CANCELLED_BATCH_REASON, results);
+      context.reportedJobs.set(record.key, jobs);
+      return;
+    }
+
     const allLocalesFinal = record.config.targetLocales.every((target) => {
       const locale = record.locales[target.phraseLocale];
       return (
@@ -3226,19 +3322,6 @@ export class PhraseWorkflow {
       });
     }
 
-    const targetsToReconcile = record.config.targetLocales.filter((target) => {
-      const locale = record.locales[target.phraseLocale];
-      if (locale?.phase === "pr-created") {
-        return (
-          pullRequestStates.get(target.phraseLocale)?.state === "open" &&
-          !locale.pullRequestReexportDelegated &&
-          Boolean(locale.pullRequestUrl) &&
-          context.pullRequestOwners.get(locale.pullRequestUrl!) === record.key &&
-          !context.exportedPullRequestUrls.has(locale.pullRequestUrl!)
-        );
-      }
-      return locale?.phase !== "failed";
-    });
     if (!targetsToReconcile.length) return;
 
     const pushRetryingForTargets = (error: unknown) => {
@@ -3366,36 +3449,7 @@ export class PhraseWorkflow {
       }
     }
 
-    const readiness = new Map<string, LocaleReadiness>();
-    const jobRefreshFailures = new Map<string, unknown>(retryableImportFailures);
-    const refreshedJobs: PhraseJobPart[] = [];
-    for (const target of targetsToReconcile) {
-      if (jobRefreshFailures.has(target.phraseLocale)) continue;
-      const targetJobs = (pinnedJobs ?? record.jobs).filter(
-        (job) => job.targetLang === target.phraseLocale,
-      );
-      if (!targetJobs.length) {
-        readiness.set(target.phraseLocale, {
-          phase: "failed",
-          reason: "Phrase returned no job part for this target locale",
-        });
-        continue;
-      }
-      try {
-        const jobs = pinnedJobs
-          ? pinnedJobs.filter((job) => job.targetLang === target.phraseLocale)
-          : await Promise.all(targetJobs.map((job) => this.getImportJob(record, job, pins)));
-        assertRefreshedJobs(jobs, targetJobs, pins.expectedSourceFilename);
-        refreshedJobs.push(...jobs);
-        readiness.set(target.phraseLocale, assessReadiness(jobs));
-      } catch (error) {
-        if (error instanceof PhrasePinMismatchError) throw error;
-        jobRefreshFailures.set(target.phraseLocale, error);
-      }
-    }
     if (refreshedJobs.length) {
-      const refreshedByUid = new Map(refreshedJobs.map((job) => [job.uid, job]));
-      const jobs = record.jobs.map((job) => refreshedByUid.get(job.uid) ?? job);
       context.reportedJobs.set(record.key, jobs);
       // Avoid a state-branch commit on every scheduled run when nothing moved in Phrase.
       if (stableJson(jobs) !== stableJson(record.jobs)) {
@@ -3445,7 +3499,7 @@ export class PhraseWorkflow {
       }
 
       const ready = readiness.get(target.phraseLocale);
-      if (ready?.phase === "failed") {
+      if (ready?.phase === "failed" || ready?.phase === "cancelled") {
         if (reexportingOpenPullRequest) push({ phase: "failed", reason: ready.reason });
         else await failLocale(ready.reason);
         continue;
@@ -4070,14 +4124,16 @@ export class PhraseWorkflow {
     if (!parentKey || record.retryParentDelegated) return revision;
 
     const parentStored = await this.dependencies.state.readBatch(parentKey);
+    const noParentHandoff =
+      parentStored && ["failed", "superseded", "cancelled"].includes(parentStored.record.phase);
     if (parentStored && hasPhrasePins(pins)) {
-      if (context && !["failed", "superseded"].includes(parentStored.record.phase)) {
+      if (context && !noParentHandoff) {
         await this.ensurePinnedReconcileJobs(parentStored.record, pins, context);
       } else {
         assertExpectedBatchConfig(parentStored.record, pins);
       }
     }
-    if (parentStored && !["failed", "superseded"].includes(parentStored.record.phase)) {
+    if (parentStored && !noParentHandoff) {
       const parent = parentStored.record;
       const retryLocales = new Set(
         record.config.targetLocales.map(({ phraseLocale }) => phraseLocale),
@@ -4292,7 +4348,7 @@ export class PhraseWorkflow {
   private async closeBatch(
     record: PhraseBatchRecord,
     revision: string,
-    phase: "failed" | "superseded",
+    phase: "failed" | "superseded" | "cancelled",
     reason: string,
     results: PhraseReconcileResult[],
   ): Promise<void> {
@@ -4302,6 +4358,9 @@ export class PhraseWorkflow {
     await this.dependencies.state.updateBatch(record, revision);
     for (const target of open) {
       results.push({ batchKey: record.key, phraseLocale: target.phraseLocale, phase, reason });
+    }
+    if (phase === "cancelled" && !open.length) {
+      results.push({ batchKey: record.key, phase, reason });
     }
   }
 
