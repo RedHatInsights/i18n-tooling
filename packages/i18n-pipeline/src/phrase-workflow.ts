@@ -1398,7 +1398,7 @@ function assessReadiness(jobs: PhraseJobPart[]): LocaleReadiness {
   if (finalJob.importStatus?.status === "ERROR") {
     return { phase: "failed", reason: `Phrase import failed for job ${finalJob.uid}` };
   }
-  if (finalJob.status === "CANCELLED" || finalJob.status === "CANCELED") {
+  if (finalJob.status === "CANCELLED") {
     return { phase: "cancelled", reason: `Final Phrase job ended with status ${finalJob.status}` };
   }
   if (FAILED_JOB_STATUSES.has(finalJob.status ?? "")) {

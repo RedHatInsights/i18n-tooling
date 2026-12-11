@@ -815,7 +815,7 @@ describe("serialized Phrase submissions", () => {
         s.phrase.inaccessibleJobUids.add("job-ja");
       }
       s.phrase.jobStatuses.set("review-fr", "CANCELLED");
-      s.phrase.jobStatuses.set("job-ja", "CANCELED");
+      s.phrase.jobStatuses.set("job-ja", "CANCELLED");
       s.phrase.jobParts = [
         { uid: "next-fr", targetLang: "fr", workflowLevel: 1 },
         { uid: "next-ja", targetLang: "ja", workflowLevel: 1 },
@@ -6893,7 +6893,7 @@ describe("PhraseWorkflow submission", () => {
       const batch = await s.workflow.submit(s.input);
       s.state.records.get(batch.key)!.record.phase = phase;
       s.phrase.jobStatuses.set("review-fr", "CANCELLED");
-      s.phrase.jobStatuses.set("job-ja", "CANCELED");
+      s.phrase.jobStatuses.set("job-ja", "CANCELLED");
 
       const results = await s.workflow.reconcile();
 
@@ -6934,7 +6934,22 @@ describe("PhraseWorkflow submission", () => {
     expect((await s.state.readBatch(batch.key))?.record.locales.fr?.phase).toBe("failed");
   });
 
-  it.each([503, 404])(
+  it("keeps a final job with an unrecognized cancellation status pending", async () => {
+    const s = makeJapaneseWorkflowScenario();
+    const batch = await s.workflow.submit(s.input);
+    s.phrase.jobStatuses.set("job-fr", "CANCELLED");
+    s.phrase.jobStatuses.set("job-ja", "CANCELED");
+
+    expect(await s.workflow.reconcile()).toContainEqual(
+      expect.objectContaining({ phraseLocale: "ja", phase: "pending" }),
+    );
+    expect((await s.state.readBatch(batch.key))?.record).toMatchObject({
+      phase: "ready",
+      locales: { ja: { phase: "pending" } },
+    });
+  });
+
+  it.each([400, 500, 503, 404])(
     "does not retire from stale cancelled status when a job lookup returns %i",
     async (status) => {
       const s = makeJapaneseWorkflowScenario();
@@ -6991,7 +7006,7 @@ describe("PhraseWorkflow submission", () => {
     s.phrase.jobStatuses.set("job-ja", "NEW");
     await s.workflow.reconcile();
     s.phrase.jobStatus = "CANCELLED";
-    s.phrase.jobStatuses.set("job-ja", "CANCELED");
+    s.phrase.jobStatuses.set("job-ja", "CANCELLED");
     const next = await s.workflow.submitWithOutcome({
       ...s.input,
       config: {

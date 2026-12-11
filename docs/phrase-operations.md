@@ -73,7 +73,7 @@ A batch for an earlier source stays `ready` while its locale PRs are open; base-
 
 ### Cancelling stale Phrase jobs
 
-The tooling never cancels Phrase jobs just because newer source exists. Finish active work unless you intend to abandon the batch. To retire it, cancel **every configured locale's final-step job** in Phrase (`CANCELLED` or `CANCELED`), not just an earlier workflow step. No locale may already have a PR recorded, even a closed one. Unreadable statuses are not evidence of cancellation.
+The tooling never cancels Phrase jobs just because newer source exists. Finish active work unless you intend to abandon the batch. To retire it, cancel **every configured locale's final-step job** in Phrase (`CANCELLED`), not just an earlier workflow step. No locale may already have a PR recorded, even a closed one. Unreadable statuses are not evidence of cancellation.
 
 Reconcile records an `importing` or `ready` batch as `cancelled` and skips it on later runs. Retirement alone exits 0 and emits one informational GitHub Actions notice per batch, not a warning or failure alert. Submit can release the reservation for changed source as soon as live statuses meet the same rule, without writing retirement state. It then submits the latest source without `--retry-failed`.
 
