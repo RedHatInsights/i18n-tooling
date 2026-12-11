@@ -1971,6 +1971,114 @@ objects:
     expect(output.join("\n")).toContain("403");
   });
 
+  it.each([
+    { conflicts: 1, exitCode: 0, outcome: "aaaaaaaaaaaa fr: pending" },
+    {
+      conflicts: 2,
+      exitCode: 1,
+      outcome:
+        "aaaaaaaaaaaa (batch): retrying — temporary; the next run continues — Phrase batch state changed concurrently",
+    },
+  ])(
+    "reconciles a batch with $conflicts state write conflict(s)",
+    async ({ conflicts, exitCode, outcome }) => {
+      await prepareReconcileProject();
+      const source = await readFile(join(projectRoot!, "locales/en.json"));
+      const key = "a".repeat(64);
+      const job = { uid: "job-fr", targetLang: "fr", workflowLevel: 1, filename: "en.json" };
+      let state: PhraseBatchRecord = {
+        schema: 1,
+        key,
+        phase: "ready",
+        repository: "example/app",
+        baseRef: "main",
+        sourceCommit: "a".repeat(40),
+        sourceDigest: createHash("sha256").update(source).digest("hex"),
+        config: {
+          projectUid: "project-uid",
+          region: "us",
+          sourceCatalog: {
+            path: "locales/en.json",
+            filename: "en.json",
+            adapter: "formatjs-json",
+            locale: "en",
+          },
+          targetLocales: [
+            { phraseLocale: "fr", repositoryLocale: "fr", outputPath: "locales/fr.json" },
+          ],
+          completionPolicy: { default: "per-locale" },
+        },
+        createdAt: "2026-10-19T00:00:00.000Z",
+        jobs: [{ ...job, status: "NEW" }],
+        warningCount: 0,
+        locales: { fr: { phase: "pending" } },
+      };
+      let revision = 0;
+      const writes: string[] = [];
+      const stdout: string[] = [];
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/git/ref/heads/i18n-tms-state"))
+          return Response.json({ object: { sha: `head-${revision}` } });
+        if (path.endsWith("/git/ref/heads/main"))
+          return Response.json({ object: { sha: state.sourceCommit } });
+        if (path.endsWith("/batches"))
+          return Response.json([{ type: "file", name: `${key}.json` }]);
+        if (path.endsWith(`/batches/${key}.json`)) {
+          if (init?.method !== "PUT") {
+            return Response.json({
+              type: "file",
+              sha: `blob-${revision}`,
+              encoding: "base64",
+              content: Buffer.from(JSON.stringify(state)).toString("base64"),
+            });
+          }
+          const body = JSON.parse(String(init.body)) as { sha: string; content: string };
+          writes.push(body.sha);
+          if (writes.length <= conflicts) {
+            state.warningCount += 1;
+            revision += 1;
+          }
+          if (body.sha !== `blob-${revision}`)
+            return Response.json({ message: "sha changed" }, { status: 409 });
+          state = JSON.parse(Buffer.from(body.content, "base64").toString()) as PhraseBatchRecord;
+          return Response.json({ content: { sha: `blob-${++revision}` } });
+        }
+        if (path.endsWith("/contents/locales/en.json")) {
+          return Response.json({
+            type: "file",
+            sha: "source",
+            encoding: "base64",
+            content: source.toString("base64"),
+          });
+        }
+        if (path === "/idm/oauth/token")
+          return Response.json({ access_token: "phrase-access-token" });
+        if (path.endsWith("/jobs/job-fr")) return Response.json({ ...job, status: "ACCEPTED" });
+        throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${input}`);
+      };
+
+      const result = await runCli(["tms", "reconcile", "--config", "phrase.json"], {
+        cwd: projectRoot!,
+        env: {
+          PHRASE_PLATFORM_API_TOKEN: "platform-token",
+          GITHUB_TOKEN: "run-token",
+          GITHUB_REPOSITORY: "example/app",
+        },
+        fetch,
+        stdout: (message) => stdout.push(message),
+      });
+
+      expect(stdout.filter((line) => line.startsWith(key.slice(0, 12)))).toEqual([
+        expect.stringContaining(outcome),
+      ]);
+      expect(result).toBe(exitCode);
+      expect(writes).toEqual(["blob-0", "blob-1"]);
+      expect(state.warningCount).toBe(conflicts);
+      expect(state.jobs[0]?.status).toBe(conflicts === 1 ? "ACCEPTED" : "NEW");
+    },
+  );
+
   it("returns success for invalid translations but fails for pipeline errors", async () => {
     await prepareReconcileProject();
     const invalidTranslation: PhraseReconcileResult = {

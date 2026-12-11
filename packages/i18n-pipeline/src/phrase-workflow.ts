@@ -2029,8 +2029,28 @@ export class PhraseWorkflow {
 
     for (const stored of storedBatches) {
       if (!needsReconciliation(stored.record) || rejectedBatchKeys.has(stored.record.key)) continue;
+      const firstResultIndex = results.length;
       try {
-        await this.reconcileBatch(stored, results, context);
+        try {
+          await this.reconcileBatch(stored, results, context);
+        } catch (error) {
+          if (!(error instanceof PhraseBatchStateConflictError)) throw error;
+          const latest = await this.dependencies.state.readBatch(stored.record.key);
+          if (!latest) throw error;
+          // Retry from durable state, not from the record the failed attempt mutated.
+          stored.record = latest.record;
+          stored.revision = latest.revision;
+          // Recompute pending rows, but keep completed deliveries and unrelated errors.
+          for (let index = results.length - 1; index >= firstResultIndex; index -= 1) {
+            if (results[index]?.phase === "pending") results.splice(index, 1);
+          }
+          if (!needsReconciliation(latest.record)) continue;
+          context.verifiedJobSnapshots.delete(latest.record.key);
+          for (const locale of Object.values(latest.record.locales)) {
+            if (locale.pullRequestUrl) context.pullRequestStateCache.delete(locale.pullRequestUrl);
+          }
+          await this.reconcileBatch(stored, results, context);
+        }
       } catch (error) {
         results.push({
           batchKey: stored.record.key,
@@ -3097,7 +3117,8 @@ export class PhraseWorkflow {
         }));
         if (hasPhrasePins(pins)) pinnedJobs = record.jobs;
       } catch (error) {
-        if (record.phase !== "failed") throw error;
+        if (error instanceof PhraseBatchStateConflictError || record.phase !== "failed")
+          throw error;
         for (const target of record.config.targetLocales) {
           results.push({
             batchKey: record.key,
@@ -3964,13 +3985,14 @@ export class PhraseWorkflow {
           }
         }
       } catch (error) {
-        // A stale revision would make every later write in this batch fail; stop here.
-        if (
-          error instanceof PhraseBatchStateConflictError ||
-          error instanceof PhrasePinMismatchError
-        ) {
+        if (error instanceof PhraseBatchStateConflictError) {
+          // This export did not finish. Let the batch retry it from the reloaded state.
+          if (reexportingOpenPullRequest && existingLocale?.pullRequestUrl) {
+            context.exportedPullRequestUrls.delete(existingLocale.pullRequestUrl);
+          }
           throw error;
         }
+        if (error instanceof PhrasePinMismatchError) throw error;
         if (error instanceof PhraseReviewerOwnedBranchError && error.pullRequestUrl) {
           push({
             phase: "pr-paused",

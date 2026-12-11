@@ -64,7 +64,8 @@ Completed translations remain deliverable after base English advances. New local
 - `per-locale` targets deliver each locale independently, including exports with errors or warnings (delivered as drafts under the [readiness policy](#locale-pull-requests)). An `all-locales` target waits for every locale's final job and stays pending while another locale has validation errors, including errors on an existing draft PR.
 - Reconciliation exports from one final job part per catalog and locale.
 - Reconcile resumes `importing` batches whose submit timed out and repairs eligible empty `creating` or `unknown` batches.
-- `tms reconcile` exits non-zero for locale failures or `retrying` errors. An error in one batch never blocks others.
+- If batch state changes during reconciliation, `tms reconcile` reloads that batch and retries it once in the same run. A successful retry reports the locale outcome, not the conflict. A second conflict reports `retrying`.
+- `tms reconcile` exits non-zero for locale failures or unresolved `retrying` errors. An error in one batch never blocks others.
 
 ### Superseded batches
 
