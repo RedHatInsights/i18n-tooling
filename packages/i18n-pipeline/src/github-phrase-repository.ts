@@ -321,9 +321,9 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
   }
 
   /**
-   * Compare-and-swap on the state file's blob SHA. Concurrent submit and reconcile runs commit
-   * different files to the same branch, and GitHub then answers 409 because the branch head
-   * moved. Retry only after observing a changed head and an unchanged file revision;
+   * Let the Contents API compare the blob SHA atomically (omit it for a new file). A read by
+   * branch name can lag our last successful write and falsely reject its returned SHA.
+   * After a 409, retry only if the branch head moved and the file revision is unchanged;
    * policy/validation rejections retain GitHub's diagnostic instead of claiming a race.
    */
   private async writeState(
@@ -343,9 +343,6 @@ export class GitHubPhraseRepository implements PhraseBatchStateStore, PhraseWork
     message: string,
   ): Promise<string> {
     for (let attempt = 1; ; attempt += 1) {
-      const current = await this.getFile(path, this.options.stateBranch);
-      if ((current?.sha ?? undefined) !== expectedRevision)
-        throw new PhraseBatchStateConflictError();
       const head = await this.getReference(this.options.stateBranch);
       try {
         const result = await this.putFile(

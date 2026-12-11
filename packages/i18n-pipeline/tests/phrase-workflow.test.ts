@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CatalogAdapterRegistry } from "../src/index.js";
 import { GitHubPhraseRepository } from "../src/github-phrase-repository.js";
 import { PhraseApiError, PhraseAuthError, type PhraseJobListPart } from "../src/phrase-client.js";
@@ -3446,7 +3446,7 @@ describe("PhraseWorkflow submission", () => {
     phrase.targetBytes = new TextEncoder().encode('{"greeting":"Salut {name}"}');
 
     expect((await workflow.reconcile())[0]).toMatchObject({ phase: "retrying" });
-    expect(conflicts).toBe(3);
+    expect(conflicts).toBe(6); // Three owned-SHA writes per attempt, one batch retry.
     expect(repository.branchHeads.get(branch)).toBe(initialHead);
     const latest = await state.readBatch(created.record.key);
     expect(latest?.record.locales.fr?.toolingCommitShas).toEqual(
@@ -3722,6 +3722,49 @@ describe("PhraseWorkflow submission", () => {
     expect(recovered?.record.locales.fr?.toolingCommitShas).toContain(pushedSha);
     expect(recovered?.record.locales.fr?.pendingToolingCommitSha).toBeUndefined();
   });
+
+  it.each(["creates", "updates"] as const)(
+    "reports each locale once when reconcile %s the French PR before a Japanese state conflict",
+    async (delivery) => {
+      const { input, phrase, repository, state, workflow } = makeJapaneseWorkflowScenario();
+      await workflow.submit(input);
+      if (delivery === "updates") {
+        phrase.jobStatuses.set("job-ja", "NEW");
+        await workflow.reconcile();
+        phrase.jobStatuses.set("job-ja", "COMPLETED");
+        phrase.targetBytes = new TextEncoder().encode('{"greeting":"Salut {name}"}');
+      }
+      const update = vi.spyOn(repository, "updateOpenPullRequest");
+      let conflicts = 0;
+      state.beforeEveryUpdateConflict = (store, candidate) => {
+        if (candidate.locales.ja?.phase !== "exporting") return;
+        const current = store.records.get(candidate.key)!;
+        expect(current.record.locales.fr?.phase).toBe("pr-created");
+        expect(repository.commitCount(current.record.locales.fr!.pullRequestBranch!)).toBe(
+          delivery === "updates" ? 2 : 1,
+        );
+        conflicts += 1;
+        store.beforeEveryUpdateConflict = undefined;
+        current.revision = String(Number(current.revision) + 1);
+      };
+
+      const results = await workflow.reconcile();
+
+      expect(conflicts).toBe(1);
+      expect(results.map(({ phraseLocale, phase }) => [phraseLocale, phase])).toEqual([
+        ["fr", "pr-created"],
+        ["ja", "pr-created"],
+      ]);
+      expect(repository.pullRequests.map(({ path }) => path)).toEqual([
+        "locales/fr.json",
+        "locales/ja.json",
+      ]);
+      expect(update).toHaveBeenCalledTimes(delivery === "updates" ? 1 : 0);
+      const [fr, ja] = repository.pullRequests;
+      expect(repository.commitCount(fr!.branch)).toBe(delivery === "updates" ? 2 : 1);
+      expect(repository.commitCount(ja!.branch)).toBe(1);
+    },
+  );
 
   it("isolates one Phrase job lookup failure while sibling locales still reconcile", async () => {
     const localesConfig: PhraseWorkflowConfig = {
