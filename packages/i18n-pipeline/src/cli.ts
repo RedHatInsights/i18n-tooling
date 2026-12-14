@@ -654,8 +654,8 @@ async function runTmsCommand(
         const finalJob = phraseFinalWorkflowJob(batch.jobs, target.phraseLocale);
         const validationErrorCount = locale?.validationErrors?.length ?? 0;
         const phase: PhraseReconcileResult["phase"] =
-          batch.phase === "superseded"
-            ? "superseded"
+          batch.phase === "superseded" || batch.phase === "cancelled"
+            ? batch.phase
             : batch.phase === "failed" ||
                 locale?.phase === "failed" ||
                 locale?.phase === "validation-failed"
@@ -696,7 +696,7 @@ async function runTmsCommand(
       for (const result of localeResults) options.stdout(formatTmsResultLine(result));
       await appendSummary(formatTmsSubmitSummary(summaryContext, outcome));
       if (outcome.deferred) return outcome.deferred.kind === "in-progress" ? 0 : 1;
-      return failedLocales.length ? 1 : 0;
+      return batch.phase !== "cancelled" && failedLocales.length ? 1 : 0;
     }
 
     const results: PhraseReconcileResult[] = await workflow.reconcile({
@@ -714,7 +714,14 @@ async function runTmsCommand(
     }
     for (const result of results) options.stdout(formatTmsResultLine(result));
     if (options.env.GITHUB_ACTIONS === "true") {
+      const retiredBatches = new Set<string>();
       for (const result of results) {
+        if (result.phase === "cancelled" && !retiredBatches.has(result.batchKey)) {
+          retiredBatches.add(result.batchKey);
+          const reason = result.reason ?? "All final-step Phrase jobs were cancelled";
+          const message = `Batch ${result.batchKey.slice(0, 12)} retired: ${reason}`;
+          options.stdout(`::notice title=i18n-pipeline::${escapeAnnotation(message)}`);
+        }
         if (result.phase !== "invalid-translation") continue;
         const message =
           `${result.phraseLocale} translation has validation errors; see the 🌐 Translation check comment on ` +

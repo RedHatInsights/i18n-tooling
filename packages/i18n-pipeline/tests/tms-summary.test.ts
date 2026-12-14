@@ -146,6 +146,24 @@ describe("TMS result lines", () => {
     );
   });
 
+  it("reports a cancelled batch as retired in the result line and step summary", () => {
+    const cancelled = result({
+      phase: "cancelled",
+      jobUid: "job-fr",
+      jobStatus: "CANCELLED",
+      region: "us",
+    });
+    expect(formatTmsResultLine(cancelled)).toBe(
+      "6c9099ac7718 fr: cancelled — Retired: all final-step Phrase jobs were cancelled; the next sync submits the latest source — Phrase job (Cancelled): https://us.cloud.memsource.com/web/job/job-fr/translate",
+    );
+    const summary = formatTmsRunSummary(context, [cancelled]);
+    expect(summary).toContain(
+      "| fr | ⏹️ cancelled | [Cancelled](<https://us.cloud.memsource.com/web/job/job-fr/translate>) | — | — | — |",
+    );
+    expect(summary).toContain("the next sync submits the latest source");
+    expect(summary).not.toMatch(/up to date|failed|undefined/);
+  });
+
   it("keeps the failed next step actionable", () => {
     expect(
       formatTmsNextStep(result({ phase: "failed", reason: "Phrase API returned HTTP 503" })),

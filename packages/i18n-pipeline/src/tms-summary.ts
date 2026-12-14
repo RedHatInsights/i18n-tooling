@@ -26,6 +26,7 @@ const RESULT_CELLS: Record<PhraseReconcileResult["phase"], string> = {
   "pr-created": "✅ PR created",
   "pr-paused": "⏸️ automation paused",
   superseded: "⏭️ superseded",
+  cancelled: "⏹️ cancelled",
 };
 
 const MAX_SUMMARY_ROWS = 200;
@@ -60,6 +61,8 @@ export function formatTmsNextStep(result: PhraseReconcileResult): string {
       return result.reason ?? REVIEWER_COMMITS_PAUSE_REASON;
     case "superseded":
       return "newer source submitted";
+    case "cancelled":
+      return "Retired: all final-step Phrase jobs were cancelled; the next sync submits the latest source";
   }
 }
 
@@ -167,7 +170,7 @@ export function formatTmsSubmitSummary(
         `> - ${markdownLink(job.uid, phraseJobUrl(batch.config.region, job.uid))}: ${escapeAlertText(job.status ?? "unknown")}`,
       );
     }
-  } else if (failureCount) {
+  } else if (batch.phase !== "cancelled" && failureCount) {
     const firstReason = failedLocales.find((locale) => locale.failureReason)?.failureReason;
     const reason = shorten(firstReason ?? batch.failureReason ?? "Phrase submission failed.", 200);
     lines.push(
@@ -195,11 +198,18 @@ export function formatTmsSubmitSummary(
     "Open in Phrase",
     phraseProjectUrl(batch.config.region, batch.config.projectUid),
   );
+  const status = deferred
+    ? "⏸️ deferred"
+    : batch.phase === "cancelled"
+      ? RESULT_CELLS.cancelled
+      : createdThisRun
+        ? "🆕 submitted"
+        : "↩️ no source change";
   lines.push(
     "",
     "| Batch | Result | Source | Jobs | Locales | |",
     "| --- | --- | --- | --- | --- | --- |",
-    `| ${codeSpan(batch.key.slice(0, 12))} | ${deferred ? "⏸️ deferred" : createdThisRun ? "🆕 submitted" : "↩️ no source change"} | ${codeSpan(batch.sourceCommit.slice(0, 7))} | ${batch.jobs.length} | ${locales} | ${projectLink} |`,
+    `| ${codeSpan(batch.key.slice(0, 12))} | ${status} | ${codeSpan(batch.sourceCommit.slice(0, 7))} | ${batch.jobs.length} | ${locales} | ${projectLink} |`,
   );
   return keepWithinStepSummaryLimit(lines);
 }
@@ -289,6 +299,9 @@ function formatReconcileAlert(results: readonly PhraseReconcileResult[]): string
       `> **⏳ ${pending.length} locale${pending.length === 1 ? "" : "s"} waiting in Phrase.**`,
     ];
   }
+
+  const cancelled = results.find((result) => result.phase === "cancelled");
+  if (cancelled) return ["> [!NOTE]", `> **${formatTmsNextStep(cancelled)}.**`];
 
   if (results.some((result) => result.phase === "pr-paused")) return [];
 
