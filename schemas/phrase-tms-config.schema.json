@@ -8,7 +8,13 @@
   "$defs": {
     "builtInAdapter": {
       "description": "tms submit and tms reconcile run with Phrase and GitHub write credentials, so they load only the CLI's built-in catalog adapters.",
-      "enum": ["formatjs-json", "icu-json", "java-properties", "openapi-problem-details"]
+      "enum": [
+        "formatjs-json",
+        "icu-json",
+        "java-properties",
+        "qute-properties",
+        "openapi-problem-details"
+      ]
     }
   },
   "properties": {

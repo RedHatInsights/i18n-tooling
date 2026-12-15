@@ -371,6 +371,11 @@ export function lintSourceMessage(id: string, pattern: string, locale: string): 
 
 /** Runs {@link lintSourceMessage} over every message in a source catalog. */
 export function lintSourceCatalog(catalog: Catalog): IcuLintFinding[] {
+  // Every rule below is ICU/CLDR-specific (plural categories, count formatting, ...). They
+  // cannot apply to a Qute catalog and would misread it as ICU, so skip them entirely.
+  if ((catalog.syntax ?? "icu") !== "icu") {
+    return [];
+  }
   return Object.entries(catalog.messages)
     .sort(([left], [right]) => left.localeCompare(right))
     .flatMap(([id, message]) => lintSourceMessage(id, message.pattern, catalog.locale));
@@ -514,6 +519,10 @@ export function lintTargetMessage(
 
 /** Runs {@link lintTargetMessage} over every message present in both catalogs. */
 export function lintTargetCatalog(source: Catalog, target: Catalog): IcuLintFinding[] {
+  // ICU/CLDR target lint cannot apply to a Qute catalog; skip it rather than misparse.
+  if ((source.syntax ?? target.syntax ?? "icu") !== "icu") {
+    return [];
+  }
   return Object.keys(source.messages)
     .filter((id) => target.messages[id])
     .sort()

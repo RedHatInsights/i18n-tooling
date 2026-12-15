@@ -6,6 +6,7 @@ import { resolve as resolveModule } from "import-meta-resolve";
 import { CatalogFormatError } from "./catalog-format-error.js";
 import { parseJavaProperties, serializeJavaProperties } from "./java-properties.js";
 import { OpenApiProblemDetailsAdapter } from "./openapi-problem-details-adapter.js";
+import { quteSyntaxProblem } from "./qute.js";
 export {
   checkCatalogs,
   getIcuArgumentNames,
@@ -101,6 +102,7 @@ export {
   type PhraseTmsConfig,
 } from "./phrase-config.js";
 export { PHRASE_TMS_PRESETS, type PhraseTmsPresetName } from "./phrase-presets.js";
+export { extractQutePlaceholders, quteSyntaxProblem } from "./qute.js";
 export {
   GitHubPhraseRepository,
   GitHubRepositoryError,
@@ -108,6 +110,15 @@ export {
 } from "./github-phrase-repository.js";
 
 export type CatalogRole = "source" | "target";
+
+/**
+ * The placeholder/validation dialect of a catalog's messages. Absent/`"icu"` means Java
+ * MessageFormat/ICU parity and lint, which every existing adapter uses. The dialect is fixed by
+ * the adapter: `java-properties` is ICU, `qute-properties` is Qute (so parity and lint treat its
+ * messages as Qute templates, not ICU). Binding the dialect to the adapter id — rather than a
+ * per-side option — makes it impossible to validate the source and target under different dialects.
+ */
+export type MessageSyntax = "icu" | "qute";
 
 export interface AdapterContext {
   locale: string;
@@ -124,6 +135,8 @@ export interface CatalogMessage {
 export interface Catalog {
   locale: string;
   messages: Record<string, CatalogMessage>;
+  /** Message dialect for parity and lint; absent means {@link MessageSyntax} `"icu"`. */
+  syntax?: MessageSyntax;
 }
 
 export interface CatalogAdapter {
@@ -191,6 +204,15 @@ function throwIcuSyntaxProblems(problems: string[]): void {
   if (problems.length) {
     throw new CatalogFormatError(
       `ICU validation failed:\n${problems.map((problem) => `  - ${problem}`).join("\n")}`,
+    );
+  }
+}
+
+function throwMessageSyntaxProblems(problems: string[], syntax: MessageSyntax): void {
+  if (problems.length) {
+    const label = syntax === "qute" ? "Qute" : "ICU";
+    throw new CatalogFormatError(
+      `${label} validation failed:\n${problems.map((problem) => `  - ${problem}`).join("\n")}`,
     );
   }
 }
@@ -321,8 +343,22 @@ export class IcuJsonAdapter implements CatalogAdapter {
   }
 }
 
+/**
+ * UTF-8 Java `.properties` catalog adapter. The message dialect is fixed at construction and
+ * baked into the adapter id, so source and target can never be validated under different dialects:
+ * `java-properties` validates/lints as Java MessageFormat/ICU, `qute-properties` as Quarkus Qute.
+ */
 export class JavaPropertiesAdapter implements CatalogAdapter {
-  readonly id = "java-properties";
+  constructor(
+    readonly id: string,
+    private readonly syntax: MessageSyntax,
+  ) {}
+
+  private syntaxProblem(pattern: string, messageId: string): string | undefined {
+    return this.syntax === "qute"
+      ? quteSyntaxProblem(pattern, messageId, this.id)
+      : icuSyntaxProblem(pattern, messageId, this.id);
+  }
 
   parseDocument(content: string): unknown {
     return parseJavaProperties(content);
@@ -330,12 +366,12 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
 
   serializeDocument(document: unknown): string {
     if (!isRecord(document)) {
-      throw new CatalogFormatError("java-properties document must be an object of key -> string");
+      throw new CatalogFormatError(`${this.id} document must be an object of key -> string`);
     }
     const entries = Object.create(null) as Record<string, string>;
     for (const [key, value] of Object.entries(document)) {
       if (typeof value !== "string") {
-        throw new CatalogFormatError(`java-properties entry "${key}" must be a string`);
+        throw new CatalogFormatError(`${this.id} entry "${key}" must be a string`);
       }
       entries[key] = value;
     }
@@ -344,43 +380,47 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
 
   read(document: unknown, context: AdapterContext): Catalog {
     if (!isRecord(document)) {
-      throw new CatalogFormatError("java-properties catalog must be an object of key -> string");
+      throw new CatalogFormatError(`${this.id} catalog must be an object of key -> string`);
     }
 
     const messages = Object.create(null) as Record<string, CatalogMessage>;
-    const icuProblems: string[] = [];
+    const problems: string[] = [];
     for (const [messageId, pattern] of Object.entries(document)) {
       if (!messageId) {
-        throw new CatalogFormatError("java-properties message IDs must be non-empty strings");
+        throw new CatalogFormatError(`${this.id} message IDs must be non-empty strings`);
       }
       if (typeof pattern !== "string") {
-        throw new CatalogFormatError(
-          `java-properties entry "${messageId}" must be a message string`,
-        );
+        throw new CatalogFormatError(`${this.id} entry "${messageId}" must be a message string`);
       }
-      const icuProblem = icuSyntaxProblem(pattern, messageId, this.id);
-      if (icuProblem) icuProblems.push(icuProblem);
+      const problem = this.syntaxProblem(pattern, messageId);
+      if (problem) problems.push(problem);
       messages[messageId] = { pattern, metadata: {} };
     }
 
-    throwIcuSyntaxProblems(icuProblems);
-    return { locale: context.locale, messages };
+    throwMessageSyntaxProblems(problems, this.syntax);
+    return { locale: context.locale, messages, syntax: this.syntax };
   }
 
   write(catalog: Catalog): unknown {
-    return Object.fromEntries(
-      Object.entries(catalog.messages).map(([id, message]) => {
-        assertValidIcuPattern(message.pattern, id, this.id);
-        return [id, message.pattern];
-      }),
-    );
+    const entries = Object.entries(catalog.messages).map(([id, message]): [string, string] => {
+      if (typeof message.pattern !== "string") {
+        throw new CatalogFormatError(`${this.id} message "${id}" must be a string`);
+      }
+      return [id, message.pattern];
+    });
+    const problems = entries
+      .map(([id, pattern]) => this.syntaxProblem(pattern, id))
+      .filter((problem): problem is string => problem !== undefined);
+    throwMessageSyntaxProblems(problems, this.syntax);
+    return Object.fromEntries(entries);
   }
 }
 
 const builtInCatalogAdapters: readonly CatalogAdapter[] = [
   new FormatJsJsonAdapter(),
   new IcuJsonAdapter(),
-  new JavaPropertiesAdapter(),
+  new JavaPropertiesAdapter("java-properties", "icu"),
+  new JavaPropertiesAdapter("qute-properties", "qute"),
   new OpenApiProblemDetailsAdapter(),
 ];
 

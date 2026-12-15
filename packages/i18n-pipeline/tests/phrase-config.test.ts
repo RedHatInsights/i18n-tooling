@@ -4,6 +4,7 @@ import {
   parsePhraseTmsConfig,
   rejectCredentialFields,
   resolvePhraseTmsConfig,
+  targetAdapterId,
 } from "../src/phrase-config.js";
 import { PHRASE_TMS_PRESETS } from "../src/phrase-presets.js";
 
@@ -255,6 +256,30 @@ describe("Phrase TMS config parser", () => {
     await expect(readJsonFixture(fixture).then(parsePhraseTmsConfig)).resolves.toMatchObject({
       workflow: { sourceCatalog: { adapter: "formatjs-json" } },
     });
+  });
+
+  it("accepts the qute-properties .properties consumer config", async () => {
+    const config = await readJsonFixture(
+      "../../../schemas/fixtures/phrase-tms-config.qute-properties.valid.json",
+    ).then(parsePhraseTmsConfig);
+
+    expect(config).toMatchObject({
+      workflow: {
+        sourceCatalog: {
+          adapter: "qute-properties",
+          filename: "notifications-backend.integrations.en.properties",
+          useProjectFileImportSettings: true,
+        },
+      },
+    });
+    // The consumer selects the Qute dialect once via the source adapter and omits targetAdapter;
+    // the target resolves to the same adapter, so the two sides can never be validated under
+    // different dialects.
+    expect(config.workflow.targetAdapter).toBeUndefined();
+    expect(targetAdapterId(config.workflow)).toBe("qute-properties");
+    expect(config.workflow.targetLocales[0]?.outputPath).toBe(
+      "common-template/src/main/resources/messages/integrations_fr.properties",
+    );
   });
 
   it("rejects the schema-invalid fixture", async () => {

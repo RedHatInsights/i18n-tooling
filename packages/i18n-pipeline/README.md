@@ -10,10 +10,46 @@ The reusable workflow builds the CLI from this source; consumers do not need an 
 | ------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------- |
 | `formatjs-json`           | FormatJS descriptors: `{ "id": { "defaultMessage": "...", "description": "..." } }` | Flat compiled messages: `{ "id": "..." }` |
 | `icu-json`                | Flat message-code-to-ICU-pattern JSON                                               | Flat message-code-to-ICU-pattern JSON     |
-| `java-properties`         | UTF-8 Java `.properties` of message-code-to-ICU-pattern (e.g. Quarkus Qute bundles) | UTF-8 Java `.properties`                  |
+| `java-properties`         | UTF-8 Java `.properties` bundles, validated as Java MessageFormat/ICU               | UTF-8 Java `.properties`                  |
+| `qute-properties`         | UTF-8 Java `.properties` bundles, validated as Quarkus Qute                         | UTF-8 Java `.properties`                  |
 | `openapi-problem-details` | OpenAPI 3 Problem Details schemas annotated with `x-i18n.message`                   | Source-only; convert to `icu-json`        |
 
-The FormatJS adapter retains string/object descriptions and other descriptor metadata. The JSON adapters validate ICU syntax with FormatJS's `@formatjs/icu-messageformat-parser`; the OpenAPI adapter also parses ICU arguments and checks them against the schema. Consumers should run native framework compilation and validation where applicable. ICU failure reports list each malformed message ID, its line and column within the pattern, and a readable parser diagnostic.
+The FormatJS adapter retains string/object descriptions and other descriptor metadata. The JSON adapters validate ICU syntax with FormatJS's `@formatjs/icu-messageformat-parser`; the OpenAPI adapter also parses ICU arguments and checks them against the schema. Consumers should run native framework compilation and validation where applicable. ICU failure reports list each malformed message ID, its line and column within the pattern, and a readable parser diagnostic. The `java-properties` and `qute-properties` adapters read/write the same UTF-8 Java `.properties` format and differ only in message dialect, which is fixed by the adapter id: `java-properties` validates and lints as Java MessageFormat/ICU; `qute-properties` validates Qute brace syntax, compares Qute placeholders for parity, and runs no ICU/CLDR lint (Qute is not ICU). Selecting the dialect by adapter id — rather than a per-side option — makes it impossible to validate the source and target under different dialects: pick the adapter once on `sourceCatalog.adapter` and omit `targetAdapter`, which the target inherits. Selecting `qute-properties` chooses the message syntax; it does not guarantee a lossless round-trip of every Qute construct (the codec rejects `.properties` input it cannot round-trip rather than mangle it).
+
+### Quarkus Qute consumer setup
+
+A Quarkus consumer selects the Qute dialect once on the source adapter and omits `targetAdapter`, so the target inherits it (`java-properties`/`qute-properties` read and write the same `.properties` format). In `.github/i18n/phrase-tms.json`:
+
+```json
+{
+  "provider": "phrase",
+  "project": { "uid": "LFsYhKphLpXQ0WWa47VZ19", "region": "eu" },
+  "state": { "branch": "i18n-tms-state-integrations", "directory": ".github/i18n-state/batches" },
+  "sourceCatalog": {
+    "path": "common-template/src/main/resources/messages/integrations.properties",
+    "filename": "notifications-backend.integrations.en.properties",
+    "adapter": "qute-properties",
+    "locale": "en",
+    "useProjectFileImportSettings": true
+  },
+  "targetOutputPath": "common-template/src/main/resources/messages/integrations_{locale}.properties",
+  "targetLocales": [{ "phraseLocale": "fr", "repositoryLocale": "fr" }]
+}
+```
+
+Do not combine this with the `hcc-ui` preset: that preset sets `targetAdapter: "formatjs-json"`, which overriding only `sourceCatalog.adapter` leaves in place, so the target would be written as JSON rather than inheriting `qute-properties`. If you use a preset that pins a target adapter, set `targetAdapter: "qute-properties"` explicitly; the omit-to-inherit shortcut above applies only when nothing else provides a target adapter.
+
+Reuse that one definition in CI from `.github/i18n/catalog-validation.json` by pointing `tmsConfig` at it and leaving `checks` empty — `validate-project` then derives the source and targets from the TMS config:
+
+```json
+{
+  "version": 1,
+  "tmsConfig": ".github/i18n/phrase-tms.json",
+  "checks": []
+}
+```
+
+Empty `checks` treats a not-yet-translated locale as **pending**: a missing `integrations_fr.properties` is allowed, so CI stays green until Phrase opens the first locale PR. If a target file must exist (fail CI when it is missing), add an explicit `checks` entry pairing the source catalog with that target instead of relying on the TMS-derived targets.
 
 ## CLI
 
