@@ -798,7 +798,7 @@ describe("serialized Phrase submissions", () => {
     s.phrase.jobStatuses.set("job-ja", "NEW");
     const sourceBytes = new TextEncoder().encode('{"greeting":{"defaultMessage":"New"}}');
     s.repository.baseSourceBytes = sourceBytes;
-    const next = { ...s.input, sourceCommit: "next-source", sourceBytes };
+    const next = { ...s.input, sourceCommit: "b".repeat(40), sourceBytes };
 
     expect((await s.workflow.submitWithOutcome(next)).deferred?.kind).toBe("in-progress");
 
@@ -830,10 +830,10 @@ describe("serialized Phrase submissions", () => {
       s.repository.baseSourceBytes = sourceBytes;
       const next = await s.workflow.submitWithOutcome({
         ...s.input,
-        sourceCommit: "next-source",
+        sourceCommit: "b".repeat(40),
         sourceBytes,
       });
-      expect(next).toMatchObject({ createdThisRun: true, batch: { sourceCommit: "next-source" } });
+      expect(next).toMatchObject({ createdThisRun: true, batch: { sourceCommit: "b".repeat(40) } });
       expect(next.batch.key).not.toBe(first.key);
       expect((await s.state.readBatch(first.key))?.record.phase).toBe(phase);
     },

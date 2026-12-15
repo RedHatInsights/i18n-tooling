@@ -1999,15 +1999,19 @@ objects:
   it("exits 0 and emits an Actions notice when reconcile retires an all-cancelled batch", async () => {
     await prepareReconcileProject();
     const source = await readFile(join(projectRoot!, "locales/en.json"));
-    const key = "a".repeat(64);
-    const job = { uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "CANCELLED" };
-    let record = {
+    const job = {
+      uid: "job-fr",
+      filename: "en.json",
+      targetLang: "fr",
+      workflowLevel: 1,
+      status: "CANCELLED",
+    };
+    let record = withDerivedKey<Omit<PhraseBatchRecord, "key">>({
       schema: 1,
-      key,
       phase: "ready",
       repository: "example/app",
       baseRef: "main",
-      sourceCommit: "abc123",
+      sourceCommit: submitCommit,
       sourceDigest: createHash("sha256").update(source).digest("hex"),
       createdAt: "2026-11-09T10:00:00.000Z",
       config: {
@@ -2027,7 +2031,8 @@ objects:
       jobs: [job],
       locales: { fr: { phase: "pending" } },
       warningCount: 0,
-    };
+    });
+    const key = record.key;
     const file = (contents: Buffer) =>
       Response.json({
         type: "file",
@@ -2037,7 +2042,8 @@ objects:
       });
     const fetch: typeof globalThis.fetch = async (input, init) => {
       const { pathname } = new URL(input instanceof Request ? input.url : String(input));
-      if (pathname.includes("/git/ref/heads/")) return Response.json({ object: { sha: "abc123" } });
+      if (pathname.includes("/git/ref/heads/"))
+        return Response.json({ object: { sha: submitCommit } });
       if (pathname.endsWith("/batches"))
         return Response.json([{ type: "file", name: `${key}.json` }]);
       if (pathname.endsWith(`/${key}.json`)) {
@@ -2072,7 +2078,7 @@ objects:
     expect(exitCode).toBe(0);
     expect(record.phase).toBe("cancelled");
     expect(stdout.filter((line) => line.startsWith("::notice"))).toEqual([
-      "::notice title=i18n-pipeline::Batch aaaaaaaaaaaa retired: All final-step Phrase jobs were cancelled; the next sync submits the latest source",
+      `::notice title=i18n-pipeline::Batch ${key.slice(0, 12)} retired: All final-step Phrase jobs were cancelled; the next sync submits the latest source`,
     ]);
   });
 
