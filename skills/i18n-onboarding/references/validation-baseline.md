@@ -2,6 +2,12 @@
 
 Use this reference when creating or updating the validation config. Create new configuration under `i18n/` (`i18n/catalog-validation.json`, and `i18n/phrase-tms.json` for the Phrase track). Keep `.github/i18n/` only when the repository already has its configuration there; never keep both locations.
 
+## Check the source input
+
+- **Compatible catalog exists:** inspect its IDs, translator context, and placeholder and plural syntax. Use it as the source input; wire an existing generator when there is one.
+- **Extractor exists but its output is not committed:** run the repository's extractor during inspection into a temporary path. If the output is compatible, plan to commit the generated source catalog and validate regeneration.
+- **Neither a compatible app catalog nor a working extractor:** report app-catalog validation and Phrase as blocked, and ask for a sample export with stable IDs, context, and any placeholders or plurals. If the messages are inline only, recommend a separate extraction change that moves a small batch into the app's message API and proves the generated catalog. Onboarding reuses the app's extractor; it does not discover and migrate hardcoded strings. Continue only with independently ready inputs, such as FEO or OpenAPI.
+
 ## Choose checks for the catalog format
 
 The config requires `version: 1` and a `checks` array. Each check has a `source` catalog and a `targets` array. Catalog entries use repository-relative `path`, `adapter`, and `locale`; adapter-specific `options` are optional.
