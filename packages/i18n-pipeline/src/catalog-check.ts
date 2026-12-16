@@ -3,7 +3,8 @@ import {
   TYPE,
   type MessageFormatElement,
 } from "@formatjs/icu-messageformat-parser";
-import type { Catalog } from "./index.js";
+import type { Catalog, MessageSyntax } from "./index.js";
+import { extractQutePlaceholders } from "./qute.js";
 
 export interface ArgumentMismatch {
   id: string;
@@ -53,7 +54,20 @@ export function getIcuArgumentNames(pattern: string, messageId: string, role: st
   }
 }
 
+/**
+ * Collects a message's placeholder/argument names using the catalog's dialect: Qute
+ * placeholders for `"qute"` catalogs, ICU arguments otherwise. Qute messages must not be
+ * parsed as ICU — the apostrophe-before-brace quoting rule and ICU-only argument syntax
+ * would both report false parity results.
+ */
+function argumentNames(pattern: string, messageId: string, role: string, syntax: MessageSyntax) {
+  return syntax === "qute"
+    ? extractQutePlaceholders(pattern)
+    : getIcuArgumentNames(pattern, messageId, role);
+}
+
 export function checkCatalogs(source: Catalog, target: Catalog): CatalogCheckResult {
+  const syntax: MessageSyntax = source.syntax ?? target.syntax ?? "icu";
   const sourceIds = Object.keys(source.messages);
   const targetIds = Object.keys(target.messages);
   const targetIdSet = new Set(targetIds);
@@ -62,8 +76,8 @@ export function checkCatalogs(source: Catalog, target: Catalog): CatalogCheckRes
   const argumentMismatches: ArgumentMismatch[] = [];
 
   for (const id of sharedIds) {
-    const sourceArguments = getIcuArgumentNames(source.messages[id]!.pattern, id, "Source");
-    const targetArguments = getIcuArgumentNames(target.messages[id]!.pattern, id, "Target");
+    const sourceArguments = argumentNames(source.messages[id]!.pattern, id, "Source", syntax);
+    const targetArguments = argumentNames(target.messages[id]!.pattern, id, "Target", syntax);
     if (
       sourceArguments.length !== targetArguments.length ||
       sourceArguments.some((name, index) => name !== targetArguments[index])

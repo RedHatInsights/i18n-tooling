@@ -1,0 +1,28 @@
+{
+  "provider": "phrase",
+  "project": {
+    "uid": "Fp1Wol0mPvJzfkv2M1Y8xl",
+    "region": "eu"
+  },
+  "state": {
+    "branch": "i18n-tms-state-integrations",
+    "directory": ".github/i18n-state/batches"
+  },
+  "sourceCatalog": {
+    "path": "common-template/src/main/resources/messages/integrations.properties",
+    "filename": "notifications-backend.integrations.en.properties",
+    "adapter": "qute-properties",
+    "locale": "en",
+    "useProjectFileImportSettings": true
+  },
+  "targetOutputPath": "common-template/src/main/resources/messages/integrations_{locale}.properties",
+  "targetLocales": [
+    {
+      "phraseLocale": "fr",
+      "repositoryLocale": "fr"
+    }
+  ],
+  "completionPolicy": {
+    "default": "per-locale"
+  }
+}

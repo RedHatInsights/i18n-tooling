@@ -1,6 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { CatalogAdapterRegistry, CatalogFormatError, convertCatalog } from "../src/index.js";
+import {
+  CatalogAdapterRegistry,
+  CatalogFormatError,
+  checkCatalogs,
+  convertCatalog,
+  lintSourceCatalog,
+} from "../src/index.js";
 
 describe("Catalog adapters", () => {
   it("round-trips extracted source descriptors and descriptions", async () => {
@@ -140,6 +146,235 @@ describe("Catalog adapters", () => {
 
     expect(read).toThrowError(CatalogFormatError);
     expect(read).toThrowError(/icu-json message "greeting" has invalid ICU syntax/);
+  });
+
+  it("round-trips Java .properties with UTF-8 accents and named placeholders", () => {
+    const source = [
+      "# Managed file",
+      "integrationDisabledTitle=Intégration désactivée",
+      "integrationDisabledHttp4xx=L'intégration {integrationLink} a répondu {statusCode}.",
+      "",
+      "integrationsButtonLabel=Integrations",
+    ].join("\n");
+    const context = { locale: "fr", role: "target" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    const document = adapter.parseDocument!(source, context);
+    const catalog = adapter.read(document, context);
+
+    expect(catalog.messages.integrationDisabledTitle?.pattern).toBe("Intégration désactivée");
+    expect(catalog.messages.integrationDisabledHttp4xx?.pattern).toBe(
+      "L'intégration {integrationLink} a répondu {statusCode}.",
+    );
+
+    const serialized = adapter.serializeDocument!(adapter.write(catalog, context), context);
+    expect(adapter.parseDocument!(serialized, context)).toEqual(document);
+    expect(serialized).toContain("integrationDisabledTitle=Intégration désactivée");
+  });
+
+  it("parses comments, colon separators, continuation lines, and escapes", () => {
+    const source = [
+      "! comment",
+      "# another comment",
+      "greeting : Hello {name}",
+      "multiLine=first \\",
+      "second",
+      "withEquals=a\\=b",
+    ].join("\n");
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    const document = adapter.parseDocument!(source, context) as Record<string, string>;
+
+    expect(document.greeting).toBe("Hello {name}");
+    expect(document.multiLine).toBe("first second");
+    expect(document.withEquals).toBe("a=b");
+  });
+
+  it("validates Java .properties as ICU/MessageFormat by default", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    // A plain Java bundle (no syntax option) is validated and linted as MessageFormat/ICU.
+    expect(
+      adapter.read(
+        { count: "{count, plural, one {# item} other {# items}}" },
+        { ...context, locale: "en" },
+      ).syntax,
+    ).toBe("icu");
+
+    const read = () => adapter.read({ greeting: "Hello {name" }, context);
+    expect(read).toThrowError(CatalogFormatError);
+    expect(read).toThrowError(/java-properties message "greeting" has invalid ICU syntax/);
+  });
+
+  it("validates Qute brace syntax, not ICU, for the qute-properties adapter", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+    const read = () => adapter.read({ greeting: "Hello {name" }, context);
+
+    expect(read).toThrowError(CatalogFormatError);
+    expect(read).toThrowError(/qute-properties message "greeting" has an unclosed "\{"/);
+  });
+
+  it("stamps the Qute syntax on the catalog it reads", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+
+    expect(adapter.read({ greeting: "Hello {name}" }, context).syntax).toBe("qute");
+  });
+
+  it("accepts an apostrophe directly before a placeholder (Qute, not ICU)", () => {
+    const registry = new CatalogAdapterRegistry();
+    const source = registry
+      .get("qute-properties")
+      .read(
+        { integrationDisabled: "Integration {integrationLink} was disabled." },
+        { locale: "en", role: "source", options: {} },
+      );
+    // ICU would read the apostrophe as a quote and drop {integrationLink}, falsely reporting
+    // the placeholder as missing from the translation.
+    const target = registry
+      .get("qute-properties")
+      .read(
+        { integrationDisabled: "L'{integrationLink} a été désactivée." },
+        { locale: "fr", role: "target", options: {} },
+      );
+
+    expect(checkCatalogs(source, target).argumentMismatches).toEqual([]);
+  });
+
+  it("treats ICU-only argument syntax as a different Qute placeholder", () => {
+    const registry = new CatalogAdapterRegistry();
+    const source = registry
+      .get("qute-properties")
+      .read(
+        { attempts: "Failed after {errorsCount} attempts." },
+        { locale: "en", role: "source", options: {} },
+      );
+    // `{errorsCount, number}` is valid ICU (same argument name) but is not Qute syntax, so it
+    // must surface as a placeholder mismatch rather than silently passing parity.
+    const target = registry
+      .get("qute-properties")
+      .read(
+        { attempts: "Échec après {errorsCount, number} tentatives." },
+        { locale: "fr", role: "target", options: {} },
+      );
+
+    const { argumentMismatches } = checkCatalogs(source, target);
+    expect(argumentMismatches).toHaveLength(1);
+    expect(argumentMismatches[0]).toMatchObject({
+      id: "attempts",
+      source: ["errorsCount"],
+      target: ["errorsCount, number"],
+    });
+  });
+
+  it("compares repeated Qute placeholders by presence, not multiplicity", () => {
+    const registry = new CatalogAdapterRegistry();
+    const source = registry
+      .get("qute-properties")
+      .read({ greeting: "{user}, welcome {user}" }, { locale: "en", role: "source", options: {} });
+    // The translation uses {user} once; it still has the same *set* of placeholders, so parity
+    // must pass — matching the ICU path, which collects argument names into a Set.
+    const target = registry
+      .get("qute-properties")
+      .read({ greeting: "Bienvenue {user}" }, { locale: "fr", role: "target", options: {} });
+
+    expect(checkCatalogs(source, target).argumentMismatches).toEqual([]);
+  });
+
+  it("round-trips a Qute-only section through qute-properties without ICU validation", () => {
+    // {#if}/{/if} is valid Qute but invalid ICU. Converting through the qute-properties adapter on
+    // both sides validates it as Qute on read and write, so it round-trips instead of being
+    // rejected as malformed ICU. (targetAdapter inheritance itself is covered in phrase-config.)
+    const converted = convertCatalog(
+      { greeting: "{#if enabled}Bonjour{/if}" },
+      new CatalogAdapterRegistry().get("qute-properties"),
+      new CatalogAdapterRegistry().get("qute-properties"),
+      { locale: "en", role: "source", options: {} },
+      { locale: "fr", role: "target", options: {} },
+    );
+    expect(converted).toEqual({ greeting: "{#if enabled}Bonjour{/if}" });
+  });
+
+  it("skips ICU source lint rules for Qute catalogs", () => {
+    const catalog = new CatalogAdapterRegistry()
+      .get("qute-properties")
+      .read(
+        { attempts: "Failed after {errorsCount} attempts." },
+        { locale: "en", role: "source", options: {} },
+      );
+    // ICU lint would recommend `{errorsCount, number}` for the count argument, which Qute
+    // cannot render; the Qute catalog must produce no ICU findings.
+    expect(lintSourceCatalog(catalog)).toEqual([]);
+  });
+
+  it("rejects malformed \\u escapes instead of silently corrupting them", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.parseDocument!("greeting=value\\u12X4", context)).toThrowError(
+      /malformed \\u escape/,
+    );
+    expect(() => adapter.parseDocument!("greeting=\\uZZZZ", context)).toThrowError(
+      CatalogFormatError,
+    );
+  });
+
+  it("rejects the ambiguous Qute brace escape in Java .properties", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.parseDocument!("greeting=literal \\{name\\}", context)).toThrowError(
+      /brace escape/,
+    );
+  });
+
+  it("rejects an empty key instead of dropping the entry", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.parseDocument!("=value", context)).toThrowError(/empty key/);
+  });
+
+  it("refuses to serialize a value ending in a backslash", () => {
+    const context = { locale: "en", role: "target" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.serializeDocument!({ path: "C:\\temp\\" }, context)).toThrowError(
+      /ending in a backslash/,
+    );
+  });
+
+  it("escapes control characters in keys so entries are not split on reload", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    const serialized = adapter.serializeDocument!({ "a\nb": "Hello" }, context);
+    expect(adapter.parseDocument!(serialized, context)).toEqual({ "a\nb": "Hello" });
+  });
+
+  it("rejects empty message IDs in Java .properties catalogs", () => {
+    const context = { locale: "en", role: "source" as const, options: {} };
+    const adapter = new CatalogAdapterRegistry().get("java-properties");
+
+    expect(() => adapter.read({ "": "Hello" }, context)).toThrowError(CatalogFormatError);
+  });
+
+  it("converts Java .properties to keyed ICU JSON through the adapter seam", () => {
+    const registry = new CatalogAdapterRegistry();
+    const context = { locale: "en", role: "source" as const, options: {} };
+
+    const converted = convertCatalog(
+      { greeting: "Hello {name}" },
+      registry.get("java-properties"),
+      registry.get("icu-json"),
+      context,
+      context,
+    );
+
+    expect(converted).toEqual({ greeting: "Hello {name}" });
   });
 
   it("extracts Problem Details codes and ICU messages from OpenAPI YAML", async () => {
