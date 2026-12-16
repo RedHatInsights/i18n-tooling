@@ -2,6 +2,12 @@
 
 Use this reference when creating or updating the validation config. Create new configuration under `i18n/` (`i18n/catalog-validation.json`, and `i18n/phrase-tms.json` for the Phrase track). Keep `.github/i18n/` only when the repository already has its configuration there; never keep both locations.
 
+## Check the source input
+
+- **Compatible catalog exists:** inspect its IDs, translator context, and placeholder and plural syntax. Use it as the source input; wire an existing generator when there is one.
+- **Extractor exists but its output is not committed:** run the repository's extractor during inspection into a temporary path. If the output is compatible, plan to commit the generated source catalog and validate regeneration.
+- **Neither a compatible app catalog nor a working extractor:** report app-catalog validation and Phrase as blocked, and ask for a sample export with stable IDs, context, and any placeholders or plurals. If the messages are inline only, recommend a separate extraction change that moves a small batch into the app's message API and proves the generated catalog. Onboarding reuses the app's extractor; it does not discover and migrate hardcoded strings. Continue only with independently ready inputs, such as FEO or OpenAPI.
+
 ## Choose checks for the catalog format
 
 The config requires `version: 1` and a `checks` array. Each check has a `source` catalog and a `targets` array. Catalog entries use repository-relative `path`, `adapter`, and `locale`; adapter-specific `options` are optional.
@@ -39,7 +45,16 @@ With `validation-config`, the reusable workflow runs `validate-ci --mode error -
 
 Leave out `catalog-adapter`, `catalog-path`, `catalog-role`, `catalog-locale`, `catalog-config` and `source-glob`: they apply only to callers without a config. This needs an i18n-tooling pin that runs `validate-ci` for configs; an older pin lints `source-glob` against `catalog-path` instead.
 
-Every consumer caller uses top-level `permissions: {}` and grants each job only the permissions it needs. Pin the reusable workflow to the head commit of i18n-tooling's default branch at the time of the run; that commit has passed the repository's review. Resolve the branch with `gh api repos/RedHatInsights/i18n-tooling --jq .default_branch` rather than assuming `main`, and do the same for the consumer's own default branch, which is often `master`. If none can be resolved, keep the `<reviewed-commit-sha>` marker and list replacing it as a follow-up; a caller with the marker is not ready to run. Once a real commit is pinned, delete the asset's `zizmor: ignore[unpinned-uses]` comment, which only covers the marker.
+Every consumer caller uses top-level `permissions: {}` and grants each job only the permissions it needs.
+
+## Choose the workflow pin
+
+- **Hub:** read `.github/workflows/sync-consumer.yml` from the default branch of `RedHatInsights/i18n-hub`. Use the same reviewed SHA that both shared Phrase workflows use, not the head of i18n-tooling's default branch. If the hub is inaccessible or the two pins disagree, ask a hub maintainer for a verified common pin before marking the workflow ready.
+- **Standalone or validation only (not hub-managed):** pin the reviewed head commit of i18n-tooling's default branch. Resolve the branch with `gh api repos/RedHatInsights/i18n-tooling --jq .default_branch` rather than assuming `main`. Use the same tooling SHA for the validation and standalone Phrase callers added or updated together.
+
+Check the config fields and lint behavior against the chosen SHA. The reusable workflow builds the CLI from that revision, so a matching CLI version alone does not prove compatibility. For example, omit `sourceLint.ignores` if the pin does not support it; if a required feature is missing in hub mode, request a hub pin update before using it instead of advancing the consumer pin independently.
+
+If no usable pin can be verified, keep the `<reviewed-commit-sha>` marker and list replacing it as a blocker; the caller is not ready to run. Once a real commit is pinned, delete the asset's `zizmor: ignore[unpinned-uses]` comment, which only covers the marker.
 
 ## Prove the plan and use the documented traps
 
