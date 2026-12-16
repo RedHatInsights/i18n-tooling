@@ -1057,6 +1057,44 @@ describe("GitHubPhraseRepository", () => {
     expect(body.branch).toBe("i18n-state");
   });
 
+  it("can mark a locale exporting when the branch read still shows its pre-refresh blob", async () => {
+    const record = batchRecord();
+    record.phase = "ready";
+    record.jobs = [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "NEW" }];
+    const stale = {
+      sha: "before-refresh",
+      content: Buffer.from(JSON.stringify(record)).toString("base64"),
+    };
+    let saved = stale;
+    const repository = new GitHubPhraseRepository({
+      repository: "example/app",
+      token: "github-run-token",
+      stateBranch: "i18n-state",
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("/git/ref/")) {
+          return response({ object: { sha: `head-${saved.sha}` } });
+        }
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as { sha: string; content: string };
+          if (body.sha !== saved.sha) return response({ message: "sha does not match" }, 409);
+          const next = JSON.parse(
+            Buffer.from(body.content, "base64").toString(),
+          ) as PhraseBatchRecord;
+          saved = { sha: next.locales.fr?.phase ?? "pending", content: body.content };
+          return response({ content: { sha: saved.sha } });
+        }
+        return response({ type: "file", encoding: "base64", ...stale });
+      },
+    });
+    const loaded = (await repository.readBatch(record.key))!;
+    loaded.record.jobs[0]!.status = "COMPLETED";
+    const refreshed = await repository.updateBatch(loaded.record, loaded.revision);
+    loaded.record.locales.fr = { phase: "exporting" };
+
+    await expect(repository.updateBatch(loaded.record, refreshed)).resolves.toBe("exporting");
+  });
+
   it("creates the durable state branch from the requested base and stores the batch", async () => {
     const record = batchRecord();
     const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -1470,8 +1508,11 @@ describe("GitHubPhraseRepository", () => {
 
   it("fails closed on stale state revisions and malformed state files", async () => {
     const record = batchRecord();
-    const fetchStale: typeof globalThis.fetch = async () =>
-      response({ type: "file", sha: "newer-blob", encoding: "base64", content: "e30=" });
+    const fetchStale: typeof globalThis.fetch = async (input, init) => {
+      if (String(input).includes("/git/ref/")) return response({ object: { sha: "head" } });
+      if (init?.method === "PUT") return response({ message: "sha does not match" }, 409);
+      return response({ type: "file", sha: "newer-blob", encoding: "base64", content: "e30=" });
+    };
     const staleRepository = new GitHubPhraseRepository({
       repository: "example/app",
       token: "github-run-token",
