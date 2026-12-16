@@ -10,7 +10,11 @@ import {
   PhraseWorkflow,
   type PhraseBatchRecord,
   type PhraseReconcileResult,
+  type PhraseWorkflowConfig,
 } from "../src/phrase-workflow.js";
+import { withDerivedKey } from "./fixtures/phrase-batch.js";
+
+const submitCommit = "abc1234" + "a".repeat(33);
 
 let projectRoot: string | undefined;
 let outsideRoot: string | undefined;
@@ -922,7 +926,7 @@ objects:
         GITHUB_TOKEN: "run-token",
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF_NAME: "phrase-pilot",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
       },
       stdout: () => undefined,
       stderr: (message) => errors.push(message),
@@ -1266,7 +1270,7 @@ objects:
       const url = input instanceof Request ? input.url : String(input);
       const method = (init?.method ?? "GET").toUpperCase();
 
-      if (url.includes("/contents/locales/en.json?ref=abc123")) {
+      if (url.includes(`/contents/locales/en.json?ref=${submitCommit}`)) {
         return new Response(
           JSON.stringify({
             type: "file",
@@ -1361,7 +1365,7 @@ objects:
           GITHUB_TOKEN: "run-token",
           GITHUB_REPOSITORY: "example/app",
           GITHUB_REF: "refs/heads/main",
-          GITHUB_SHA: "abc123",
+          GITHUB_SHA: submitCommit,
           GITHUB_STEP_SUMMARY: summaryPath,
         },
         fetch,
@@ -1398,7 +1402,7 @@ objects:
         phase: kind === "cancelled" ? "cancelled" : "ready",
         repository: "example/app",
         baseRef: "main",
-        sourceCommit: "1111111aaaa",
+        sourceCommit: "1111111" + "a".repeat(33),
         sourceDigest: "c".repeat(64),
         createdAt: "2026-11-09T10:00:00.000Z",
         config: {
@@ -1424,7 +1428,7 @@ objects:
               deferred: {
                 kind,
                 reason: "Final-step Phrase jobs of batch bbbbbbbbbbbb are not complete for fr",
-                sourceCommit: "abc1234ffff",
+                sourceCommit: submitCommit,
                 blockingJobs: batch.jobs,
               },
             }),
@@ -1438,7 +1442,7 @@ objects:
             GITHUB_TOKEN: "run-token",
             GITHUB_REPOSITORY: "example/app",
             GITHUB_REF: "refs/heads/main",
-            GITHUB_SHA: "abc1234ffff",
+            GITHUB_SHA: submitCommit,
             GITHUB_STEP_SUMMARY: summaryPath,
           },
           stdout: (message) => stdout.push(message),
@@ -1611,7 +1615,7 @@ objects:
               GITHUB_TOKEN: "run-token",
               GITHUB_REPOSITORY: "example/app",
               GITHUB_REF: "refs/heads/main",
-              GITHUB_SHA: "abc123",
+              GITHUB_SHA: submitCommit,
             },
             fetch,
             stdout: (message) => output.push(message),
@@ -1659,7 +1663,7 @@ objects:
         GITHUB_TOKEN: "run-token",
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF: "refs/heads/phrase-pilot",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
       },
       fetch: async (input) => {
         calls.push(input instanceof Request ? input.url : String(input));
@@ -1674,7 +1678,7 @@ objects:
       "Source bytes do not match the source file at the requested commit",
     );
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain("/contents/deploy/frontend.yaml?ref=abc123");
+    expect(calls[0]).toContain(`/contents/deploy/frontend.yaml?ref=${submitCommit}`);
     expect(calls[0]).not.toContain("insights-rbac-ui-feo-frontend-en.json");
   });
 
@@ -1864,8 +1868,7 @@ objects:
   it("passes repeated fallback logins to the workflow without failing a locale on assignment error", async () => {
     projectRoot = await mkdtemp(join(tmpdir(), "i18n-cli-tms-fallback-workflow-"));
     await writeFile(join(projectRoot, "phrase.json"), phraseTmsConfig());
-    const batchKey = "a".repeat(64);
-    const sourceCatalogConfig = {
+    const sourceCatalogConfig: PhraseWorkflowConfig = {
       projectUid: "project-uid",
       region: "us",
       sourceCatalog: {
@@ -1881,13 +1884,12 @@ objects:
     };
     let stateRevision = "state-1";
     let stateWriteCount = 0;
-    let stateRecord: Record<string, unknown> = {
+    let stateRecord: PhraseBatchRecord = withDerivedKey<Omit<PhraseBatchRecord, "key">>({
       schema: 1,
-      key: batchKey,
       phase: "completed",
       repository: "example/app",
       baseRef: "main",
-      sourceCommit: "abc123",
+      sourceCommit: "a".repeat(40),
       sourceDigest: "b".repeat(64),
       config: sourceCatalogConfig,
       createdAt: "2026-10-19T00:00:00.000Z",
@@ -1901,7 +1903,10 @@ objects:
           pullRequestAssigneesPending: true,
         },
       },
-    };
+    });
+    const batchKey = stateRecord.key;
+    const branch = `i18n/phrase-${batchKey.slice(0, 16)}-fr`;
+    stateRecord.locales.fr!.pullRequestBranch = branch;
     const assigneeBodies: unknown[] = [];
     const output: string[] = [];
     const statePath = `/contents/.github/i18n-state/batches/${batchKey}.json`;
@@ -1927,10 +1932,7 @@ objects:
       }
       if (parsed.pathname.endsWith(statePath) && method === "PUT") {
         const body = JSON.parse(String(init?.body)) as { content: string };
-        stateRecord = JSON.parse(Buffer.from(body.content, "base64").toString("utf8")) as Record<
-          string,
-          unknown
-        >;
+        stateRecord = JSON.parse(Buffer.from(body.content, "base64").toString("utf8"));
         stateRevision = `state-${++stateWriteCount + 1}`;
         return new Response(JSON.stringify({ content: { sha: stateRevision } }));
       }
@@ -1938,6 +1940,15 @@ objects:
         return new Response(
           JSON.stringify([{ sha: "source-change", author: { login: "source-author" } }]),
         );
+      }
+      if (parsed.pathname.endsWith("/pulls/7") && method === "GET") {
+        return Response.json({
+          state: "closed",
+          head: {
+            ref: branch,
+            repo: { full_name: "example/app" },
+          },
+        });
       }
       if (parsed.pathname.endsWith("/issues/7/assignees") && method === "POST") {
         assigneeBodies.push(JSON.parse(String(init?.body)));
@@ -1977,7 +1988,7 @@ objects:
       { assignees: ["source-author"] },
       { assignees: ["hub-fallback", "team-owner"] },
     ]);
-    const locale = (stateRecord.locales as Record<string, Record<string, unknown>>).fr!;
+    const locale = stateRecord.locales.fr!;
     expect(stateRecord.phase).toBe("completed");
     expect(locale.phase).toBe("pr-created");
     expect(locale.pullRequestAssigneesPending).toBeUndefined();
@@ -1988,15 +1999,19 @@ objects:
   it("exits 0 and emits an Actions notice when reconcile retires an all-cancelled batch", async () => {
     await prepareReconcileProject();
     const source = await readFile(join(projectRoot!, "locales/en.json"));
-    const key = "a".repeat(64);
-    const job = { uid: "job-fr", targetLang: "fr", workflowLevel: 1, status: "CANCELLED" };
-    let record = {
+    const job = {
+      uid: "job-fr",
+      filename: "en.json",
+      targetLang: "fr",
+      workflowLevel: 1,
+      status: "CANCELLED",
+    };
+    let record = withDerivedKey<Omit<PhraseBatchRecord, "key">>({
       schema: 1,
-      key,
       phase: "ready",
       repository: "example/app",
       baseRef: "main",
-      sourceCommit: "abc123",
+      sourceCommit: submitCommit,
       sourceDigest: createHash("sha256").update(source).digest("hex"),
       createdAt: "2026-11-09T10:00:00.000Z",
       config: {
@@ -2016,7 +2031,8 @@ objects:
       jobs: [job],
       locales: { fr: { phase: "pending" } },
       warningCount: 0,
-    };
+    });
+    const key = record.key;
     const file = (contents: Buffer) =>
       Response.json({
         type: "file",
@@ -2026,7 +2042,8 @@ objects:
       });
     const fetch: typeof globalThis.fetch = async (input, init) => {
       const { pathname } = new URL(input instanceof Request ? input.url : String(input));
-      if (pathname.includes("/git/ref/heads/")) return Response.json({ object: { sha: "abc123" } });
+      if (pathname.includes("/git/ref/heads/"))
+        return Response.json({ object: { sha: submitCommit } });
       if (pathname.endsWith("/batches"))
         return Response.json([{ type: "file", name: `${key}.json` }]);
       if (pathname.endsWith(`/${key}.json`)) {
@@ -2061,7 +2078,7 @@ objects:
     expect(exitCode).toBe(0);
     expect(record.phase).toBe("cancelled");
     expect(stdout.filter((line) => line.startsWith("::notice"))).toEqual([
-      "::notice title=i18n-pipeline::Batch aaaaaaaaaaaa retired: All final-step Phrase jobs were cancelled; the next sync submits the latest source",
+      `::notice title=i18n-pipeline::Batch ${key.slice(0, 12)} retired: All final-step Phrase jobs were cancelled; the next sync submits the latest source`,
     ]);
   });
 
@@ -2204,7 +2221,7 @@ objects:
     );
   });
 
-  it("processes shared batches unpinned while repairing only the loaded config's stuck batch", async () => {
+  it("skips other configs on a shared state branch without touching their batches", async () => {
     projectRoot = await mkdtemp(join(tmpdir(), "i18n-cli-tms-repair-scope-"));
     await mkdir(join(projectRoot, "locales"));
     const sourceBytes = Buffer.from(JSON.stringify({ greeting: { defaultMessage: "Hello" } }));
@@ -2212,7 +2229,7 @@ objects:
     await writeFile(join(projectRoot, "phrase.json"), phraseTmsConfig());
     const now = new Date().toISOString();
     const sourceDigest = createHash("sha256").update(sourceBytes).digest("hex");
-    const currentConfig = {
+    const currentConfig: PhraseWorkflowConfig = {
       projectUid: "project-uid",
       region: "us",
       sourceCatalog: {
@@ -2227,7 +2244,7 @@ objects:
       ],
       completionPolicy: { default: "per-locale" },
     };
-    const otherConfig = {
+    const otherConfig: PhraseWorkflowConfig = {
       projectUid: "other-project",
       region: "eu",
       sourceCatalog: {
@@ -2242,44 +2259,57 @@ objects:
       ],
       completionPolicy: { default: "per-locale" },
     };
-    const currentKey = "a".repeat(64);
-    const otherReadyKey = "b".repeat(64);
-    const otherStuckKey = "c".repeat(64);
     const batch = (
-      key: string,
-      phase: string,
-      batchConfig: typeof currentConfig | typeof otherConfig,
-      locales: Record<string, { phase: string; failureReason?: string }>,
-      jobs: Array<{ uid: string; targetLang: string; workflowLevel: number }> = [],
-    ) => ({
-      schema: 1,
-      key,
-      phase,
-      repository: "example/app",
-      baseRef: "main",
-      sourceCommit: "abc123",
-      sourceDigest,
-      config: batchConfig,
-      createdAt: now,
-      jobs,
-      warningCount: 0,
-      locales,
-    });
-    const stateRecords = new Map<string, Record<string, unknown>>([
-      [currentKey, batch(currentKey, "unknown", currentConfig, { fr: { phase: "pending" } })],
-      [
-        otherReadyKey,
-        batch(
-          otherReadyKey,
-          "ready",
-          otherConfig,
-          { de: { phase: "failed", failureReason: "previous Phrase failure" } },
-          [{ uid: "other-job", targetLang: "de", workflowLevel: 1 }],
-        ),
-      ],
-      [otherStuckKey, batch(otherStuckKey, "creating", otherConfig, { de: { phase: "pending" } })],
-    ]);
-    const otherStuckBefore = structuredClone(stateRecords.get(otherStuckKey));
+      phase: PhraseBatchRecord["phase"],
+      batchConfig: PhraseWorkflowConfig,
+      locales: PhraseBatchRecord["locales"],
+      jobs: PhraseBatchRecord["jobs"] = [],
+      attempt = 0,
+    ) =>
+      withDerivedKey<Omit<PhraseBatchRecord, "key">>({
+        schema: 1,
+        phase,
+        repository: "example/app",
+        baseRef: "main",
+        sourceCommit: "a".repeat(40),
+        sourceDigest,
+        config: batchConfig,
+        createdAt: now,
+        jobs,
+        warningCount: 0,
+        locales,
+        attempt,
+      });
+    const current = batch("unknown", currentConfig, { fr: { phase: "pending" } });
+    const currentKey = current.key;
+    const records = [
+      current,
+      batch(
+        "ready",
+        otherConfig,
+        { de: { phase: "failed", failureReason: "previous Phrase failure" } },
+        [{ uid: "other-job", targetLang: "de", workflowLevel: 1 }],
+      ),
+      batch("creating", otherConfig, { de: { phase: "pending" } }, [], 1),
+      batch(
+        "unknown",
+        {
+          ...currentConfig,
+          sourceCatalog: { ...currentConfig.sourceCatalog, filename: "other-en.json" },
+        },
+        { fr: { phase: "pending" } },
+      ),
+      batch(
+        "unknown",
+        { ...currentConfig, projectUid: "other-project" },
+        { fr: { phase: "pending" } },
+      ),
+    ];
+    const stateRecords = new Map(records.map((record) => [record.key, record]));
+    const foreignRecordsBefore = structuredClone(
+      [...stateRecords].filter(([key]) => key !== currentKey),
+    );
+    const writtenBatchKeys = new Set<string>();
     let revisionNumber = 0;
     const revisions = new Map(
       [...stateRecords.keys()].map((key) => [key, `sha-${++revisionNumber}`]),
@@ -2321,14 +2351,9 @@ objects:
           );
         }
         if (method === "PUT") {
+          writtenBatchKeys.add(key);
           const body = JSON.parse(String(init?.body)) as { content: string };
-          stateRecords.set(
-            key,
-            JSON.parse(Buffer.from(body.content, "base64").toString("utf8")) as Record<
-              string,
-              unknown
-            >,
-          );
+          stateRecords.set(key, JSON.parse(Buffer.from(body.content, "base64").toString("utf8")));
           revisions.set(key, `sha-${++revisionNumber}`);
           return new Response(JSON.stringify({ content: { sha: revisions.get(key) } }));
         }
@@ -2402,16 +2427,100 @@ objects:
     expect(output.some((line) => line.startsWith(`${currentKey.slice(0, 12)} fr: pending`))).toBe(
       true,
     );
-    expect(output.some((line) => line.includes(otherStuckKey.slice(0, 12)))).toBe(false);
     expect(stateRecords.get(currentKey)).toMatchObject({
       phase: "ready",
       jobs: [{ uid: "recovered-job-fr" }],
     });
-    expect(stateRecords.get(otherReadyKey)).toMatchObject({ phase: "completed" });
-    expect(stateRecords.get(otherStuckKey)).toEqual(otherStuckBefore);
+    expect(writtenBatchKeys).toEqual(new Set([currentKey]));
+    for (const [key, record] of foreignRecordsBefore) {
+      expect(output.some((line) => line.includes(key.slice(0, 12)))).toBe(false);
+      expect(stateRecords.get(key)).toEqual(record);
+    }
     expect(listProjectUids.every((projectUid) => projectUid === "project-uid")).toBe(true);
     expect(listWorkflowLevels).toEqual(["1", "1", "2", "2"]);
   });
+
+  it.each([
+    ["jobs", { jobs: undefined }],
+    ["uid", { jobs: [{ uid: "job-\uD800", targetLang: "fr", workflowLevel: 1 }] }],
+    ["repository", { repository: "example/other" }],
+    ["outputPath", {}],
+  ])(
+    "quarantines a batch with invalid %s through the CLI without making mutations",
+    async (field, overrides) => {
+      await prepareReconcileProject();
+      const record = withDerivedKey({
+        schema: 1,
+        phase: "ready",
+        repository: "example/app",
+        baseRef: "main",
+        sourceCommit: "b".repeat(40),
+        sourceDigest: "c".repeat(64),
+        createdAt: "2026-10-20T00:00:00Z",
+        warningCount: 0,
+        jobs: [{ uid: "job-fr", targetLang: "fr", workflowLevel: 1 }],
+        locales: { fr: { phase: "pending" } },
+        config: {
+          projectUid: "project-uid",
+          region: "us",
+          sourceCatalog: {
+            path: "locales/en.json",
+            filename: "en.json",
+            adapter: "formatjs-json",
+            locale: "en",
+          },
+          targetLocales: [
+            {
+              phraseLocale: "fr",
+              repositoryLocale: "fr",
+              outputPath: field === "outputPath" ? ".github/workflows/x.yml" : "locales/fr.json",
+            },
+          ],
+          completionPolicy: { default: "per-locale" },
+        },
+        ...overrides,
+      });
+      const { key } = record;
+      const calls: string[] = [];
+      const output: string[] = [];
+      const stateDir = "/repos/example/app/contents/.github/i18n-state/batches";
+      const exitCode = await runCli(["tms", "reconcile", "--config", "phrase.json"], {
+        cwd: projectRoot,
+        env: {
+          PHRASE_PLATFORM_API_TOKEN: "phrase-token",
+          GITHUB_TOKEN: "github-token",
+          GITHUB_REPOSITORY: "example/app",
+        },
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          const method = init?.method ?? "GET";
+          calls.push(`${method} ${url.origin}${url.pathname}`);
+          if (url.pathname === stateDir && method === "GET") {
+            return Response.json([{ type: "file", name: `${key}.json` }]);
+          }
+          if (url.pathname === `${stateDir}/${key}.json` && method === "GET") {
+            return Response.json({
+              type: "file",
+              sha: "state-blob",
+              encoding: "base64",
+              content: Buffer.from(JSON.stringify(record)).toString("base64"),
+            });
+          }
+          return new Response("Unexpected request", { status: 500 });
+        },
+        stdout: (message) => output.push(message),
+        stderr: (message) => output.push(message),
+      });
+      expect(exitCode).toBe(1);
+      expect(output.join("\n")).toMatch(
+        new RegExp(`${key.slice(0, 12)} \\(batch\\): failed.*${field}`),
+      );
+      expect(calls).toEqual([
+        `GET https://api.github.com${stateDir}`,
+        `GET https://api.github.com${stateDir}/${key}.json`,
+      ]);
+    },
+  );
 
   it("requires an explicit base ref for pull-request runs and ignores empty workflow inputs", async () => {
     projectRoot = await mkdtemp(join(tmpdir(), "i18n-cli-tms-base-"));
@@ -2442,7 +2551,7 @@ objects:
         GITHUB_REPOSITORY: "example/app",
         GITHUB_REF: "refs/pull/12/merge",
         GITHUB_REF_NAME: "12/merge",
-        GITHUB_SHA: "abc123",
+        GITHUB_SHA: submitCommit,
         I18N_BASE_REF: "",
       },
       fetch: async (input) => {
