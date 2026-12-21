@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { checkCatalogs } from "./catalog-check.js";
 import { describeArgumentMismatch, lintTargetCatalog } from "./icu-lint.js";
-import { parseCatalogDocument, serializeCatalogDocument } from "./catalog-document.js";
+import { parseCatalogBytes, serializeCatalogDocument } from "./catalog-document.js";
 import type { Catalog, CatalogAdapter, CatalogAdapterRegistry } from "./index.js";
 import {
   PhraseApiError,
@@ -1549,11 +1549,7 @@ export class PhraseWorkflow {
     };
     let sourceDocument: unknown;
     try {
-      sourceDocument = parseCatalogDocument(
-        new TextDecoder().decode(input.sourceBytes),
-        sourceAdapter,
-        sourceContext,
-      );
+      sourceDocument = parseCatalogBytes(input.sourceBytes, sourceAdapter, sourceContext);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const format = sourceAdapter.parseDocument ? `adapter "${sourceAdapter.id}" input` : "JSON";
@@ -2575,10 +2571,7 @@ export class PhraseWorkflow {
             role: "target" as const,
             options: config.targetOptions ?? {},
           };
-    return adapter.read(
-      parseCatalogDocument(new TextDecoder().decode(bytes), adapter, context),
-      context,
-    );
+    return adapter.read(parseCatalogBytes(bytes, adapter, context), context);
   }
 
   private async postSupersededPullRequestNotice(
@@ -3388,7 +3381,7 @@ export class PhraseWorkflow {
         options: record.config.sourceCatalog.options ?? {},
       };
       sourceCatalog = sourceAdapter.read(
-        parseCatalogDocument(new TextDecoder().decode(pinnedSourceBytes), sourceAdapter, context),
+        parseCatalogBytes(pinnedSourceBytes, sourceAdapter, context),
         context,
       );
     } catch {
@@ -4265,7 +4258,7 @@ export class PhraseWorkflow {
         options: record.config.targetOptions ?? {},
       };
       const targetCatalog = targetAdapter.read(
-        parseCatalogDocument(new TextDecoder().decode(targetBytes), targetAdapter, context),
+        parseCatalogBytes(targetBytes, targetAdapter, context),
         context,
       );
       const comparison = checkCatalogs(sourceCatalog, targetCatalog);

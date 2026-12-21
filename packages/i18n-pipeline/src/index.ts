@@ -14,7 +14,12 @@ export {
   type CatalogCheckResult,
 } from "./catalog-check.js";
 export { CatalogFormatError } from "./catalog-format-error.js";
-export { parseCatalogDocument, serializeCatalogDocument } from "./catalog-document.js";
+export {
+  decodeCatalogBytes,
+  parseCatalogBytes,
+  parseCatalogDocument,
+  serializeCatalogDocument,
+} from "./catalog-document.js";
 export {
   extractFeoCatalog,
   feoTemplateLocales,
@@ -143,6 +148,13 @@ export interface Catalog {
 
 export interface CatalogAdapter {
   readonly id: string;
+  /**
+   * Decode raw catalog bytes to text before {@link parseDocument}. Defaults to UTF-8 when
+   * omitted. Adapters whose wire format is not UTF-8 (e.g. Java `.properties`, which Phrase
+   * exports as ISO-8859-1) override this so charset handling is the adapter's concern rather
+   * than the caller's — callers decode through {@link decodeCatalogBytes}.
+   */
+  decode?(bytes: Uint8Array): string;
   parseDocument?(content: string, context: AdapterContext): unknown;
   serializeDocument?(document: unknown, context: AdapterContext): string;
   read(document: unknown, context: AdapterContext): Catalog;
@@ -360,6 +372,22 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
     return this.syntax === "qute"
       ? quteSyntaxProblem(pattern, messageId, this.id)
       : icuSyntaxProblem(pattern, messageId, this.id);
+  }
+
+  /**
+   * Decode `.properties` bytes. Quarkus authors and loads these bundles as UTF-8, but Phrase
+   * exports Java `.properties` as ISO-8859-1 (the format's historical default), so accented
+   * bytes come back as lone high bytes rather than UTF-8 sequences. Try strict UTF-8 first —
+   * which covers our own UTF-8 source files and any ASCII `\\uXXXX`-escaped export — and fall
+   * back to ISO-8859-1 only when the bytes are not valid UTF-8, instead of letting a lenient
+   * UTF-8 decode replace every accent with a U+FFFD replacement character.
+   */
+  decode(bytes: Uint8Array): string {
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return Buffer.from(bytes).toString("latin1");
+    }
   }
 
   parseDocument(content: string): unknown {
