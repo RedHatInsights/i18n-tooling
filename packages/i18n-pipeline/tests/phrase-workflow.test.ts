@@ -1183,6 +1183,63 @@ describe("Phrase .properties export charset", () => {
     expect(decoded).toContain("status=ACTIVÉ !");
     expect(decoded).not.toContain("ɠ");
   });
+
+  it("honors a configured outputCharset for a UTF-8 Phrase .properties export", async () => {
+    const propertiesConfig: PhraseWorkflowConfig = {
+      ...config,
+      sourceCatalog: {
+        ...config.sourceCatalog,
+        adapter: "qute-properties",
+        outputCharset: "utf-8",
+      },
+      targetAdapter: "qute-properties",
+      targetLocales: [
+        {
+          phraseLocale: "fr",
+          repositoryLocale: "fr",
+          outputPath: "messages/integrations_fr.properties",
+        },
+      ],
+    };
+    const sourcePropertiesBytes = new TextEncoder().encode("status=ACTIVE\n");
+
+    const phrase = new FakePhrase();
+    // This consumer configured the Phrase import setting to export UTF-8, so É is the 2-byte
+    // C3 89 sequence. Decoding it as ISO-8859-1 (the .properties default) would mojibake it;
+    // the configured outputCharset must win.
+    phrase.targetBytes = new TextEncoder().encode("status=ACTIVÉ\n");
+
+    const state = new MemoryStateStore();
+    const repository = new FakeRepository();
+    repository.baseSourceBytes = sourcePropertiesBytes;
+    repository.pinnedSourceBytes = sourcePropertiesBytes;
+
+    const workflow = new PhraseWorkflow({
+      phrase,
+      state,
+      repository,
+      catalogAdapters: new CatalogAdapterRegistry(),
+    });
+    await workflow.submit({
+      repository: "example/app",
+      baseRef: "phrase-pilot",
+      sourceCommit: "abc123",
+      sourceBytes: sourcePropertiesBytes,
+      config: propertiesConfig,
+    });
+    phrase.jobStatus = "COMPLETED";
+
+    const results = await workflow.reconcile();
+    expect(results.map((result) => result.phase)).toContain("pr-created");
+
+    const [batch] = await state.listBatches();
+    const branch = batch!.record.locales.fr!.pullRequestBranch!;
+    const written = repository.branchFiles.get(branch)?.get("messages/integrations_fr.properties");
+    const decoded = new TextDecoder().decode(written);
+
+    expect(decoded).toContain("status=ACTIVÉ");
+    expect(decoded).not.toContain("Ã");
+  });
 });
 
 function listedPhraseJob(

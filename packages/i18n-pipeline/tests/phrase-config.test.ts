@@ -83,6 +83,26 @@ describe("Phrase TMS config parser", () => {
     );
   });
 
+  it("parses sourceCatalog.outputCharset and rejects a non-string value", () => {
+    expect(
+      parsePhraseTmsConfig({
+        ...minimalConfig,
+        sourceCatalog: { ...minimalConfig.sourceCatalog, outputCharset: "utf-8" },
+      }).workflow.sourceCatalog.outputCharset,
+    ).toBe("utf-8");
+
+    expect(
+      parsePhraseTmsConfig(minimalConfig).workflow.sourceCatalog.outputCharset,
+    ).toBeUndefined();
+
+    expect(() =>
+      parsePhraseTmsConfig({
+        ...minimalConfig,
+        sourceCatalog: { ...minimalConfig.sourceCatalog, outputCharset: 42 },
+      }),
+    ).toThrow('TMS config "sourceCatalog.outputCharset" must be a non-empty string');
+  });
+
   it("requires only sourceCatalog.path for a preset and supports output templates without a preset", () => {
     expect(
       parsePhraseTmsConfig({

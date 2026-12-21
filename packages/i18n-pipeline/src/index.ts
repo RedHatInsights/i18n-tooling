@@ -149,15 +149,16 @@ export interface Catalog {
 export interface CatalogAdapter {
   readonly id: string;
   /**
-   * Decode a translated target file downloaded from Phrase. Phrase serializes each catalog
-   * format in a fixed charset — UTF-8 for JSON, ISO-8859-1 for Java `.properties` — so the
-   * download is decoded with that explicit, known charset rather than guessed from byte
-   * validity. Guessing is unsound: a lone-accent ISO-8859-1 export can itself be valid UTF-8
-   * (e.g. `É` + no-break space is bytes `C9 A0`, which decodes to `ɠ`), so a strict-UTF-8
-   * attempt would silently mis-decode it. Defaults to UTF-8 when omitted. Only the Phrase
-   * download path uses this; repository catalogs are always read and written as UTF-8.
+   * Charset Phrase serializes this catalog format in when it exports a translated target file,
+   * as a `TextDecoder` label (e.g. `"utf-8"`, `"iso-8859-1"`). Defaults to UTF-8 when omitted.
+   * It is an explicit, known charset, not one guessed from byte validity: a lone-accent
+   * ISO-8859-1 export can itself be valid UTF-8 (e.g. `É` + no-break space is bytes `C9 A0`,
+   * decoding to `ɠ`), so a strict-UTF-8 attempt would silently mis-decode it. A per-config
+   * `sourceCatalog.outputCharset` overrides this to honor a non-default Phrase import setting.
+   * Only the Phrase download path uses it; repository catalogs are always read and written as
+   * UTF-8.
    */
-  decodePhraseExport?(bytes: Uint8Array): string;
+  readonly phraseExportCharset?: string;
   parseDocument?(content: string, context: AdapterContext): unknown;
   serializeDocument?(document: unknown, context: AdapterContext): string;
   read(document: unknown, context: AdapterContext): Catalog;
@@ -378,15 +379,12 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
   }
 
   /**
-   * Decode a Phrase-exported `.properties` target file. Phrase serializes Java `.properties`
-   * as ISO-8859-1 (the format's historical default), so decode the download with that exact
-   * charset rather than guessing from UTF-8 validity. Quarkus authors and loads the committed
-   * bundles as UTF-8; the serialized output written back to the repository is UTF-8, so the
-   * round-trip ends UTF-8 while the Phrase download leg is read as ISO-8859-1.
+   * Phrase exports Java `.properties` as ISO-8859-1 (the format's historical default), so the
+   * download leg is decoded as ISO-8859-1 unless a `sourceCatalog.outputCharset` overrides it.
+   * Quarkus authors and loads the committed bundles as UTF-8, and the serialized output written
+   * back to the repository is UTF-8, so the round-trip ends UTF-8.
    */
-  decodePhraseExport(bytes: Uint8Array): string {
-    return Buffer.from(bytes).toString("latin1");
-  }
+  readonly phraseExportCharset = "iso-8859-1";
 
   parseDocument(content: string): unknown {
     return parseJavaProperties(content);

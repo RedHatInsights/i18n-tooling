@@ -39,6 +39,8 @@ A Quarkus consumer selects the Qute dialect once on the source adapter and omits
 
 Do not combine this with the `hcc-ui` preset: that preset sets `targetAdapter: "formatjs-json"`, which overriding only `sourceCatalog.adapter` leaves in place, so the target would be written as JSON rather than inheriting `qute-properties`. If you use a preset that pins a target adapter, set `targetAdapter: "qute-properties"` explicitly; the omit-to-inherit shortcut above applies only when nothing else provides a target adapter.
 
+Phrase exports Java `.properties` as ISO-8859-1 by default, and `qute-properties` decodes the download accordingly (the committed catalog stays UTF-8). If your Phrase import setting exports a different charset, set `sourceCatalog.outputCharset` (a `TextDecoder` label, e.g. `"utf-8"`) to match it.
+
 Reuse that one definition in CI from `.github/i18n/catalog-validation.json` by pointing `tmsConfig` at it and leaving `checks` empty — `validate-project` then derives the source and targets from the TMS config:
 
 ```json

@@ -102,6 +102,11 @@
         },
         "useProjectFileImportSettings": {
           "type": "boolean"
+        },
+        "outputCharset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Charset Phrase exports target files in, as a TextDecoder label (e.g. \"utf-8\", \"iso-8859-1\"). Mirrors the Phrase import setting's outputCharset. Overrides the adapter default (ISO-8859-1 for .properties, UTF-8 otherwise); only the Phrase download path uses it."
         }
       },
       "additionalProperties": false

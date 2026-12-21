@@ -1,3 +1,4 @@
+import { CatalogFormatError } from "./catalog-format-error.js";
 import type { AdapterContext, CatalogAdapter } from "./index.js";
 
 /** Parse adapter-specific catalog text, defaulting to JSON for existing adapters. */
@@ -10,23 +11,34 @@ export function parseCatalogDocument(
 }
 
 /**
- * Decode a translated target file downloaded from Phrase using the charset Phrase serializes
- * that catalog format in (default UTF-8). Only the download path uses this; repository catalogs
- * are always read and written as UTF-8.
+ * Decode a translated target file downloaded from Phrase. The charset is explicit, not guessed:
+ * `outputCharset` (a per-config override honoring Phrase's import-setting charset) wins, else the
+ * adapter's known {@link CatalogAdapter.phraseExportCharset}, else UTF-8. Only the download path
+ * uses this; repository catalogs are always read and written as UTF-8.
  */
-export function decodePhraseExport(bytes: Uint8Array, adapter: CatalogAdapter): string {
-  return adapter.decodePhraseExport
-    ? adapter.decodePhraseExport(bytes)
-    : new TextDecoder().decode(bytes);
+export function decodePhraseExport(
+  bytes: Uint8Array,
+  adapter: CatalogAdapter,
+  outputCharset?: string,
+): string {
+  const charset = outputCharset ?? adapter.phraseExportCharset ?? "utf-8";
+  try {
+    return new TextDecoder(charset).decode(bytes);
+  } catch {
+    throw new CatalogFormatError(
+      `Unsupported Phrase export charset "${charset}" for adapter "${adapter.id}"`,
+    );
+  }
 }
 
-/** Decode (via the adapter's Phrase export charset) then parse a downloaded catalog. */
+/** Decode (via the resolved Phrase export charset) then parse a downloaded catalog. */
 export function parsePhraseExport(
   bytes: Uint8Array,
   adapter: CatalogAdapter,
   context: AdapterContext,
+  outputCharset?: string,
 ): unknown {
-  return parseCatalogDocument(decodePhraseExport(bytes, adapter), adapter, context);
+  return parseCatalogDocument(decodePhraseExport(bytes, adapter, outputCharset), adapter, context);
 }
 
 /** Serialize a catalog document, defaulting to formatted JSON for existing adapters. */

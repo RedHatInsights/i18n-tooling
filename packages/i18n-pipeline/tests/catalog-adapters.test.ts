@@ -174,13 +174,20 @@ describe("Catalog adapters", () => {
     expect(serialized).toContain("integrationDisabledTitle=Intégration désactivée");
   });
 
+  it("declares ISO-8859-1 as the .properties Phrase export charset", () => {
+    const registry = new CatalogAdapterRegistry();
+
+    expect(registry.get("qute-properties").phraseExportCharset).toBe("iso-8859-1");
+    expect(registry.get("java-properties").phraseExportCharset).toBe("iso-8859-1");
+  });
+
   it("decodes a Phrase ISO-8859-1 .properties export, not lenient UTF-8", () => {
     const adapter = new CatalogAdapterRegistry().get("qute-properties");
     // Phrase exports Java .properties as ISO-8859-1: é is a lone 0xE9 byte, invalid UTF-8.
     const text = "integrationDisabledTitle=Intégration désactivée";
     const latin1 = new Uint8Array(Buffer.from(text, "latin1"));
 
-    const decoded = adapter.decodePhraseExport!(latin1);
+    const decoded = decodePhraseExport(latin1, adapter);
 
     expect(decoded).toBe(text);
     expect(decoded).not.toContain("�");
@@ -193,10 +200,29 @@ describe("Catalog adapters", () => {
     const adapter = new CatalogAdapterRegistry().get("qute-properties");
     const latin1 = new Uint8Array(Buffer.from("status=ACTIVÉ !", "latin1"));
 
-    const decoded = adapter.decodePhraseExport!(latin1);
+    const decoded = decodePhraseExport(latin1, adapter);
 
     expect(decoded).toBe("status=ACTIVÉ !");
     expect(decoded).not.toContain("ɠ");
+  });
+
+  it("honors a configured outputCharset override for a UTF-8 Phrase export", () => {
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+    // A consumer whose Phrase import setting is configured UTF-8: é is the 2-byte C3 A9.
+    const utf8 = new Uint8Array(Buffer.from("integrationDisabledTitle=Intégration", "utf8"));
+
+    // Without the override the .properties default (ISO-8859-1) would mojibake it...
+    expect(decodePhraseExport(utf8, adapter)).toContain("Ã©");
+    // ...and the explicit outputCharset decodes it correctly.
+    expect(decodePhraseExport(utf8, adapter, "utf-8")).toBe("integrationDisabledTitle=Intégration");
+  });
+
+  it("rejects an unsupported outputCharset", () => {
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+
+    expect(() => decodePhraseExport(new Uint8Array([0x61]), adapter, "no-such-charset")).toThrow(
+      CatalogFormatError,
+    );
   });
 
   it("parses a Phrase ISO-8859-1 export end to end through parsePhraseExport", () => {
@@ -224,6 +250,7 @@ describe("Catalog adapters", () => {
     const adapter = new CatalogAdapterRegistry().get("icu-json");
     const bytes = new Uint8Array(Buffer.from('{"greeting":"Café"}', "utf8"));
 
+    expect(adapter.phraseExportCharset).toBeUndefined();
     expect(decodePhraseExport(bytes, adapter)).toBe('{"greeting":"Café"}');
   });
 

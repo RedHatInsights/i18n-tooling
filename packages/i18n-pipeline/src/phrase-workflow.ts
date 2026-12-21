@@ -56,6 +56,8 @@ export interface PhraseWorkflowConfig {
     options?: Record<string, unknown>;
     importSettingsUid?: string;
     useProjectFileImportSettings?: boolean;
+    /** Charset Phrase exports target files in (mirrors the import setting's `outputCharset`). */
+    outputCharset?: string;
   };
   targetAdapter?: string;
   targetOptions?: Record<string, unknown>;
@@ -4269,7 +4271,12 @@ export class PhraseWorkflow {
         options: record.config.targetOptions ?? {},
       };
       const targetCatalog = targetAdapter.read(
-        parsePhraseExport(targetBytes, targetAdapter, context),
+        parsePhraseExport(
+          targetBytes,
+          targetAdapter,
+          context,
+          record.config.sourceCatalog.outputCharset,
+        ),
         context,
       );
       const comparison = checkCatalogs(sourceCatalog, targetCatalog);
