@@ -15,9 +15,9 @@ export {
 } from "./catalog-check.js";
 export { CatalogFormatError } from "./catalog-format-error.js";
 export {
-  decodeCatalogBytes,
-  parseCatalogBytes,
+  decodePhraseExport,
   parseCatalogDocument,
+  parsePhraseExport,
   serializeCatalogDocument,
 } from "./catalog-document.js";
 export {
@@ -149,12 +149,15 @@ export interface Catalog {
 export interface CatalogAdapter {
   readonly id: string;
   /**
-   * Decode raw catalog bytes to text before {@link parseDocument}. Defaults to UTF-8 when
-   * omitted. Adapters whose wire format is not UTF-8 (e.g. Java `.properties`, which Phrase
-   * exports as ISO-8859-1) override this so charset handling is the adapter's concern rather
-   * than the caller's — callers decode through {@link decodeCatalogBytes}.
+   * Decode a translated target file downloaded from Phrase. Phrase serializes each catalog
+   * format in a fixed charset — UTF-8 for JSON, ISO-8859-1 for Java `.properties` — so the
+   * download is decoded with that explicit, known charset rather than guessed from byte
+   * validity. Guessing is unsound: a lone-accent ISO-8859-1 export can itself be valid UTF-8
+   * (e.g. `É` + no-break space is bytes `C9 A0`, which decodes to `ɠ`), so a strict-UTF-8
+   * attempt would silently mis-decode it. Defaults to UTF-8 when omitted. Only the Phrase
+   * download path uses this; repository catalogs are always read and written as UTF-8.
    */
-  decode?(bytes: Uint8Array): string;
+  decodePhraseExport?(bytes: Uint8Array): string;
   parseDocument?(content: string, context: AdapterContext): unknown;
   serializeDocument?(document: unknown, context: AdapterContext): string;
   read(document: unknown, context: AdapterContext): Catalog;
@@ -375,19 +378,14 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
   }
 
   /**
-   * Decode `.properties` bytes. Quarkus authors and loads these bundles as UTF-8, but Phrase
-   * exports Java `.properties` as ISO-8859-1 (the format's historical default), so accented
-   * bytes come back as lone high bytes rather than UTF-8 sequences. Try strict UTF-8 first —
-   * which covers our own UTF-8 source files and any ASCII `\\uXXXX`-escaped export — and fall
-   * back to ISO-8859-1 only when the bytes are not valid UTF-8, instead of letting a lenient
-   * UTF-8 decode replace every accent with a U+FFFD replacement character.
+   * Decode a Phrase-exported `.properties` target file. Phrase serializes Java `.properties`
+   * as ISO-8859-1 (the format's historical default), so decode the download with that exact
+   * charset rather than guessing from UTF-8 validity. Quarkus authors and loads the committed
+   * bundles as UTF-8; the serialized output written back to the repository is UTF-8, so the
+   * round-trip ends UTF-8 while the Phrase download leg is read as ISO-8859-1.
    */
-  decode(bytes: Uint8Array): string {
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      return Buffer.from(bytes).toString("latin1");
-    }
+  decodePhraseExport(bytes: Uint8Array): string {
+    return Buffer.from(bytes).toString("latin1");
   }
 
   parseDocument(content: string): unknown {

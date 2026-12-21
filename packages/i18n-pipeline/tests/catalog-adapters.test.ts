@@ -5,9 +5,9 @@ import {
   CatalogFormatError,
   checkCatalogs,
   convertCatalog,
-  decodeCatalogBytes,
+  decodePhraseExport,
   lintSourceCatalog,
-  parseCatalogBytes,
+  parsePhraseExport,
 } from "../src/index.js";
 
 describe("Catalog adapters", () => {
@@ -174,27 +174,32 @@ describe("Catalog adapters", () => {
     expect(serialized).toContain("integrationDisabledTitle=Intégration désactivée");
   });
 
-  it("decodes UTF-8 .properties bytes without corruption", () => {
-    const adapter = new CatalogAdapterRegistry().get("qute-properties");
-    const text = "integrationDisabledTitle=Intégration désactivée";
-    const utf8 = new Uint8Array(Buffer.from(text, "utf8"));
-
-    expect(adapter.decode!(utf8)).toBe(text);
-  });
-
-  it("falls back to ISO-8859-1 when Phrase exports .properties as Latin-1", () => {
+  it("decodes a Phrase ISO-8859-1 .properties export, not lenient UTF-8", () => {
     const adapter = new CatalogAdapterRegistry().get("qute-properties");
     // Phrase exports Java .properties as ISO-8859-1: é is a lone 0xE9 byte, invalid UTF-8.
     const text = "integrationDisabledTitle=Intégration désactivée";
     const latin1 = new Uint8Array(Buffer.from(text, "latin1"));
 
-    const decoded = adapter.decode!(latin1);
+    const decoded = adapter.decodePhraseExport!(latin1);
 
     expect(decoded).toBe(text);
     expect(decoded).not.toContain("�");
   });
 
-  it("parses Latin-1 Phrase exports end to end through parseCatalogBytes", () => {
+  it("decodes ISO-8859-1 bytes that are also valid UTF-8 with the explicit charset", () => {
+    // Regression for the unsound "strict UTF-8, else Latin-1" heuristic: ISO-8859-1
+    // "É" (0xC9) followed by a no-break space (0xA0) is the valid UTF-8 sequence for U+0260
+    // "ɠ", so a strict-UTF-8 decode accepts it silently and the Latin-1 fallback never runs.
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+    const latin1 = new Uint8Array(Buffer.from("status=ACTIVÉ !", "latin1"));
+
+    const decoded = adapter.decodePhraseExport!(latin1);
+
+    expect(decoded).toBe("status=ACTIVÉ !");
+    expect(decoded).not.toContain("ɠ");
+  });
+
+  it("parses a Phrase ISO-8859-1 export end to end through parsePhraseExport", () => {
     const adapter = new CatalogAdapterRegistry().get("qute-properties");
     const context = { locale: "fr", role: "target" as const, options: {} };
     const latin1 = new Uint8Array(
@@ -207,7 +212,7 @@ describe("Catalog adapters", () => {
       ),
     );
 
-    const catalog = adapter.read(parseCatalogBytes(latin1, adapter, context), context);
+    const catalog = adapter.read(parsePhraseExport(latin1, adapter, context), context);
 
     expect(catalog.messages.integrationDisabledTitle?.pattern).toBe("Intégration désactivée");
     expect(catalog.messages.integrationDisabledLatestError?.pattern).toBe(
@@ -215,11 +220,11 @@ describe("Catalog adapters", () => {
     );
   });
 
-  it("decodes as UTF-8 for adapters without a custom charset", () => {
+  it("decodes a Phrase export as UTF-8 for adapters without an explicit charset", () => {
     const adapter = new CatalogAdapterRegistry().get("icu-json");
     const bytes = new Uint8Array(Buffer.from('{"greeting":"Café"}', "utf8"));
 
-    expect(decodeCatalogBytes(bytes, adapter)).toBe('{"greeting":"Café"}');
+    expect(decodePhraseExport(bytes, adapter)).toBe('{"greeting":"Café"}');
   });
 
   it("parses comments, colon separators, continuation lines, and escapes", () => {
