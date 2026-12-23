@@ -318,7 +318,7 @@ jobs:
           annotations: true
 
   pack-parity:
-    name: Pack parity (${{ matrix.pm }}, Node 22.14)
+    name: Pack parity (${{ matrix.pm }}, Node 22.18)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -342,7 +342,7 @@ jobs:
       - name: Set up consumer Node.js and npm
         uses: $/.github/actions/setup-environment
         with:
-          node-version: 22.14.0
+          node-version: 22.18.0
           cache: "false"
 
       - name: Set up Bun

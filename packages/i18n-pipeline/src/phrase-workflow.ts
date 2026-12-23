@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { checkCatalogs } from "./catalog-check.js";
 import { describeArgumentMismatch, lintTargetCatalog } from "./icu-lint.js";
-import { parseCatalogDocument, serializeCatalogDocument } from "./catalog-document.js";
+import {
+  parseCatalogDocument,
+  parsePhraseExport,
+  serializeCatalogDocument,
+} from "./catalog-document.js";
 import type { Catalog, CatalogAdapter, CatalogAdapterRegistry } from "./index.js";
 import {
   PhraseApiError,
@@ -52,6 +56,8 @@ export interface PhraseWorkflowConfig {
     options?: Record<string, unknown>;
     importSettingsUid?: string;
     useProjectFileImportSettings?: boolean;
+    /** Charset Phrase exports target files in (mirrors the import setting's `outputCharset`). */
+    outputCharset?: string;
   };
   targetAdapter?: string;
   targetOptions?: Record<string, unknown>;
@@ -4265,7 +4271,12 @@ export class PhraseWorkflow {
         options: record.config.targetOptions ?? {},
       };
       const targetCatalog = targetAdapter.read(
-        parseCatalogDocument(new TextDecoder().decode(targetBytes), targetAdapter, context),
+        parsePhraseExport(
+          targetBytes,
+          targetAdapter,
+          context,
+          record.config.sourceCatalog.outputCharset,
+        ),
         context,
       );
       const comparison = checkCatalogs(sourceCatalog, targetCatalog);

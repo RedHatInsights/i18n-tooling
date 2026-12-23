@@ -74,7 +74,7 @@ can now fail `--mode error` on detected fragment composition.
 
 ## npm consumers (after the first release)
 
-Install with its FormatJS peer, which is required even for `configs.recommended` (Node.js 22.14+, ESLint 9 or 10):
+Install with its FormatJS peer, which is required even for `configs.recommended` (Node.js 22.18+, ESLint 9 or 10):
 
 ```bash
 npm install --save-dev @redhat-cloud-services/eslint-plugin-i18n eslint-plugin-formatjs@8.1.0 eslint@9

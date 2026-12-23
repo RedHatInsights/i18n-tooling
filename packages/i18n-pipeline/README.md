@@ -1,6 +1,6 @@
 # `@redhat-cloud-services/i18n-pipeline`
 
-Node.js 22.14+ workspace package for repository-owned locale catalogs. It provides a normalized `Catalog` model, built-in FormatJS, keyed ICU JSON, and OpenAPI Problem Details adapters, adapter-owned text codecs, ICU pattern validation, generated-catalog sync, and the `i18n-pipeline` CLI.
+Node.js 22.18+ workspace package for repository-owned locale catalogs. It provides a normalized `Catalog` model, built-in FormatJS, keyed ICU JSON, and OpenAPI Problem Details adapters, adapter-owned text codecs, ICU pattern validation, generated-catalog sync, and the `i18n-pipeline` CLI.
 
 The reusable workflow builds the CLI from this source; consumers do not need an npm dependency on this repository. npm consumer usage below applies after the first release. Framework extraction and compilation stay with each consumer's native tooling. Catalog-format adapters normalize repository artifacts; TMS-provider adapters are a separate future seam.
 
@@ -38,6 +38,8 @@ A Quarkus consumer selects the Qute dialect once on the source adapter and omits
 ```
 
 Do not combine this with the `hcc-ui` preset: that preset sets `targetAdapter: "formatjs-json"`, which overriding only `sourceCatalog.adapter` leaves in place, so the target would be written as JSON rather than inheriting `qute-properties`. If you use a preset that pins a target adapter, set `targetAdapter: "qute-properties"` explicitly; the omit-to-inherit shortcut above applies only when nothing else provides a target adapter.
+
+Phrase exports Java `.properties` as ISO-8859-1 by default, and `qute-properties` decodes the download accordingly (the committed catalog stays UTF-8). If your Phrase import setting exports a different charset, set `sourceCatalog.outputCharset` (a `TextDecoder` label, e.g. `"utf-8"`) to match it.
 
 Reuse that one definition in CI from `.github/i18n/catalog-validation.json` by pointing `tmsConfig` at it and leaving `checks` empty — `validate-project` then derives the source and targets from the TMS config:
 
@@ -265,7 +267,7 @@ Bare package specifiers resolve from the consumer root under ESM import conditio
 
 ## npm consumers (after the first release)
 
-Install the CLI as a development dependency (Node.js 22.14+):
+Install the CLI as a development dependency (Node.js 22.18+):
 
 ```bash
 npm install --save-dev @redhat-cloud-services/i18n-pipeline

@@ -14,7 +14,12 @@ export {
   type CatalogCheckResult,
 } from "./catalog-check.js";
 export { CatalogFormatError } from "./catalog-format-error.js";
-export { parseCatalogDocument, serializeCatalogDocument } from "./catalog-document.js";
+export {
+  decodePhraseExport,
+  parseCatalogDocument,
+  parsePhraseExport,
+  serializeCatalogDocument,
+} from "./catalog-document.js";
 export {
   extractFeoCatalog,
   feoTemplateLocales,
@@ -143,6 +148,17 @@ export interface Catalog {
 
 export interface CatalogAdapter {
   readonly id: string;
+  /**
+   * Charset Phrase serializes this catalog format in when it exports a translated target file,
+   * as a charset label (e.g. `"utf-8"`, `"iso-8859-1"`). Defaults to UTF-8 when omitted.
+   * It is an explicit, known charset, not one guessed from byte validity: a lone-accent
+   * ISO-8859-1 export can itself be valid UTF-8 (e.g. `É` + no-break space is bytes `C9 A0`,
+   * decoding to `ɠ`), so a strict-UTF-8 attempt would silently decode it wrong. A per-config
+   * `sourceCatalog.outputCharset` overrides this to honor a non-default Phrase import setting.
+   * Only the Phrase download path uses it; repository catalogs are always read and written as
+   * UTF-8.
+   */
+  readonly phraseExportCharset?: string;
   parseDocument?(content: string, context: AdapterContext): unknown;
   serializeDocument?(document: unknown, context: AdapterContext): string;
   read(document: unknown, context: AdapterContext): Catalog;
@@ -361,6 +377,14 @@ export class JavaPropertiesAdapter implements CatalogAdapter {
       ? quteSyntaxProblem(pattern, messageId, this.id)
       : icuSyntaxProblem(pattern, messageId, this.id);
   }
+
+  /**
+   * Phrase exports Java `.properties` as ISO-8859-1 (the format's historical default), so the
+   * download leg is decoded as ISO-8859-1 unless a `sourceCatalog.outputCharset` overrides it.
+   * Quarkus authors and loads the committed bundles as UTF-8, and the serialized output written
+   * back to the repository is UTF-8, so the round-trip ends UTF-8.
+   */
+  readonly phraseExportCharset = "iso-8859-1";
 
   parseDocument(content: string): unknown {
     return parseJavaProperties(content);

@@ -373,6 +373,7 @@ function parseResolvedPhraseTmsConfig(value: unknown): PhraseTmsConfig {
       "options",
       "importSettingsUid",
       "useProjectFileImportSettings",
+      "outputCharset",
     ],
     'TMS config "sourceCatalog"',
   );
@@ -385,6 +386,10 @@ function parseResolvedPhraseTmsConfig(value: unknown): PhraseTmsConfig {
   const importSettingsUid = optionalString(
     source.importSettingsUid,
     'TMS config "sourceCatalog.importSettingsUid"',
+  );
+  const outputCharset = optionalString(
+    source.outputCharset,
+    'TMS config "sourceCatalog.outputCharset"',
   );
   if (
     source.useProjectFileImportSettings !== undefined &&
@@ -455,6 +460,7 @@ function parseResolvedPhraseTmsConfig(value: unknown): PhraseTmsConfig {
       ...(source.useProjectFileImportSettings === true
         ? { useProjectFileImportSettings: true }
         : {}),
+      ...(outputCharset ? { outputCharset } : {}),
     },
     ...(targetAdapter ? { targetAdapter } : {}),
     ...(targetOptions ? { targetOptions } : {}),
