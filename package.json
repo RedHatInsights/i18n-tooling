@@ -30,7 +30,7 @@
     "test:pack-parity": "node scripts/pack-parity.mjs"
   },
   "engines": {
-    "node": ">=22.14.0"
+    "node": ">=22.18.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",

@@ -1,6 +1,6 @@
 # `@redhat-cloud-services/i18n-pipeline`
 
-Node.js 22.14+ workspace package for repository-owned locale catalogs. It provides a normalized `Catalog` model, built-in FormatJS, keyed ICU JSON, and OpenAPI Problem Details adapters, adapter-owned text codecs, ICU pattern validation, generated-catalog sync, and the `i18n-pipeline` CLI.
+Node.js 22.18+ workspace package for repository-owned locale catalogs. It provides a normalized `Catalog` model, built-in FormatJS, keyed ICU JSON, and OpenAPI Problem Details adapters, adapter-owned text codecs, ICU pattern validation, generated-catalog sync, and the `i18n-pipeline` CLI.
 
 The reusable workflow builds the CLI from this source; consumers do not need an npm dependency on this repository. npm consumer usage below applies after the first release. Framework extraction and compilation stay with each consumer's native tooling. Catalog-format adapters normalize repository artifacts; TMS-provider adapters are a separate future seam.
 
@@ -267,7 +267,7 @@ Bare package specifiers resolve from the consumer root under ESM import conditio
 
 ## npm consumers (after the first release)
 
-Install the CLI as a development dependency (Node.js 22.14+):
+Install the CLI as a development dependency (Node.js 22.18+):
 
 ```bash
 npm install --save-dev @redhat-cloud-services/i18n-pipeline

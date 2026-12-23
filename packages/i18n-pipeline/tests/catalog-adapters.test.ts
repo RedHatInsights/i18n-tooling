@@ -206,6 +206,18 @@ describe("Catalog adapters", () => {
     expect(decoded).not.toContain("ɠ");
   });
 
+  it("decodes ISO-8859-1 control bytes as Latin-1, not Windows-1252", () => {
+    // `TextDecoder("iso-8859-1")` is really Windows-1252, which maps 0x85 to "…" (U+2026).
+    // True ISO-8859-1 maps 0x85 to U+0085, so decode .properties bytes via Node's "latin1".
+    const adapter = new CatalogAdapterRegistry().get("qute-properties");
+    const bytes = new Uint8Array([0x6b, 0x3d, 0x85]); // "k=" + byte 0x85
+
+    const decoded = decodePhraseExport(bytes, adapter);
+
+    expect(decoded).toBe("k=\u0085");
+    expect(decoded).not.toContain("…");
+  });
+
   it("honors a configured outputCharset override for a UTF-8 Phrase export", () => {
     const adapter = new CatalogAdapterRegistry().get("qute-properties");
     // A consumer whose Phrase import setting is configured UTF-8: é is the 2-byte C3 A9.

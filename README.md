@@ -49,7 +49,7 @@ To onboard by hand, follow the [consumer onboarding checklist](docs/consumer-onb
 | [`examples/`](examples/) | FEO and Phrase consumer examples |
 | [`skills/i18n-onboarding/`](skills/i18n-onboarding/) | The onboarding agent skill |
 
-The packages target Node.js 22.14+. Framework extraction and compilation stay in each consumer's native tooling. Consumers need no npm dependency on this repository until the first release; the reusable workflows build the tooling from the pinned commit.
+The packages target Node.js 22.18+. Framework extraction and compilation stay in each consumer's native tooling. Consumers need no npm dependency on this repository until the first release; the reusable workflows build the tooling from the pinned commit.
 
 ## Documentation
 

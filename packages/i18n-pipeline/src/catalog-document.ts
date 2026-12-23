@@ -22,6 +22,13 @@ export function decodePhraseExport(
   outputCharset?: string,
 ): string {
   const charset = outputCharset ?? adapter.phraseExportCharset ?? "utf-8";
+  // WHATWG `TextDecoder` maps the "iso-8859-1" label to Windows-1252, which diverges from true
+  // ISO-8859-1/Latin-1 across 0x80–0x9F (e.g. byte 0x85 decodes to "…" U+2026 instead of U+0085).
+  // Java `.properties` exports are genuine ISO-8859-1, so decode those bytes with Node's "latin1"
+  // for an exact 1:1 byte-to-codepoint mapping; keep `TextDecoder` for every other charset.
+  if (isLatin1(charset)) {
+    return Buffer.from(bytes).toString("latin1");
+  }
   try {
     return new TextDecoder(charset).decode(bytes);
   } catch {
@@ -29,6 +36,15 @@ export function decodePhraseExport(
       `Unsupported Phrase export charset "${charset}" for adapter "${adapter.id}"`,
     );
   }
+}
+
+/** Whether a charset label denotes ISO-8859-1/Latin-1, which Node's "latin1" decodes faithfully. */
+function isLatin1(charset: string): boolean {
+  const normalized = charset
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]/g, "");
+  return normalized === "iso88591" || normalized === "latin1" || normalized === "l1";
 }
 
 /** Decode (via the resolved Phrase export charset) then parse a downloaded catalog. */
